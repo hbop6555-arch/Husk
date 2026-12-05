@@ -1,0 +1,52 @@
+name: Build Husk IPA (WebKit pinned)
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Tools
+        run: |
+          set -x
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i ios || true
+          df -h /
+          brew install meson ninja pkg-config xcodegen qemu
+          rustup target add aarch64-apple-ios
+      - name: Pin WebKit (ANGLE source) to Husk's September 2026 date
+        run: |
+          set -x
+          mkdir -p third_party/gpu
+          git clone --filter=tree:0 --no-checkout --shallow-since=2026-08-25 https://github.com/WebKit/WebKit.git third_party/gpu/webkit
+          cd third_party/gpu/webkit
+          C=$(git rev-list -1 --before=2026-09-12T00:00:00Z HEAD)
+          git log -1 --format='pinned WebKit %H %cd' "$C"
+          git sparse-checkout init --cone
+          git sparse-checkout set Source/ThirdParty/ANGLE Configurations Tools/Scripts Tools/ccache
+          git checkout --detach "$C"
+      - name: Build
+        run: |
+          mkdir -p build
+          set -o pipefail
+          ./scripts/ci_build.sh build/Husk.ipa 2>&1 | tee build/ci.log
+      - name: Disk
+        if: always()
+        run: df -h /
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: husk-build
+          if-no-files-found: warn
+          path: |
+            build/Husk.ipa
+            build/Husk.tipa
+            build/ci.log
+            build/logs
+            /tmp/husk_ipa/build.log
