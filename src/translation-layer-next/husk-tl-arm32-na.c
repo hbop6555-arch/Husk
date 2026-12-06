@@ -109,6 +109,17 @@ static void after_activity_resume(jobj *self, const jvalue *args)
     uint32_t act = g_act, cbs = g_cbs;
     if (!self || !act || get32(act + 12) == 0) return;
     if (atomic_exchange(&delivered, true)) { call_cb(cbs, CB_RESUME, act, 0); return; }   /* a later resume */
+    /* Android's NativeActivity takes the window's surface (getWindow().takeSurface), so its views and the theme's
+     * windowBackground are never drawn. Husk's takeSurface is a no-op and the compositor draws the window's views over
+     * the game's frames: an opaque theme background (black) hid everything. Clear it, so the views are transparent. */
+    jvalue win = tl_jni_call(self, "getWindow", "()Landroid/view/Window;", NULL);
+    if (tl_jni_pending()) tl_jni_clear();
+    if (win.l) {
+        jvalue nul[1]; memset(nul, 0, sizeof(nul));
+        tl_jni_call(win.l, "setBackgroundDrawable", "(Landroid/graphics/drawable/Drawable;)V", nul);
+        if (tl_jni_pending()) { tl_log_line("na32: clearing the window background threw"); tl_jni_clear(); }
+        else tl_log_line("na32: window background cleared (the game draws the whole screen)");
+    }
     static int queue_token;
     uint32_t window = tl_a32_intern_host(tl_nwindow_get()), queue = tl_a32_intern_host(&queue_token);
     call_cb(cbs, CB_START, act, 0);
