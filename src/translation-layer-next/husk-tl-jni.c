@@ -35,8 +35,53 @@ static uint32_t hash_str(const char *s) { uint32_t h = 2166136261u; while (*s) {
 
 /* --------------------------------------------------------------- objects */
 
+/* What Java allocates, by class, between two heartbeats: nothing is ever freed while the Java runtime is up (no collector), so a game
+ * that makes objects every frame grows without bound, and this names the class that does it. Counts are best effort (racy). */
+static _Atomic uint64_t g_alloc_n, g_alloc_b;
+static struct { tl_jclass *_Atomic c; _Atomic uint64_t n, b; } g_acls[512];
+static void alloc_note(tl_jclass *c, uint64_t bytes, int count)
+{
+    atomic_fetch_add_explicit(&g_alloc_n, (uint64_t)count, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_alloc_b, bytes, memory_order_relaxed);
+    uintptr_t h = ((uintptr_t)c >> 4) * 0x9E3779B1u;
+    for (int i = 0; i < 8; i++) {
+        unsigned k = (unsigned)(h + i) & 511;
+        tl_jclass *cur = atomic_load_explicit(&g_acls[k].c, memory_order_relaxed);
+        if (!cur) { tl_jclass *z = NULL; if (atomic_compare_exchange_strong(&g_acls[k].c, &z, c)) cur = c; else cur = z; }
+        if (cur == c) {
+            atomic_fetch_add_explicit(&g_acls[k].n, (uint64_t)count, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_acls[k].b, bytes, memory_order_relaxed);
+            return;
+        }
+    }
+}
+/* Objects and bytes since the last call, and the three classes that took the most bytes; the counters start again from zero. */
+void tl_jni_alloc_report(uint64_t *objs, uint64_t *bytes, char *top, size_t topn)
+{
+    *objs = atomic_exchange(&g_alloc_n, 0);
+    *bytes = atomic_exchange(&g_alloc_b, 0);
+    int best[3] = { -1, -1, -1 }; uint64_t bb[3] = { 0, 0, 0 }, bn[3] = { 0, 0, 0 };
+    for (int k = 0; k < 512; k++) {
+        if (!atomic_load_explicit(&g_acls[k].c, memory_order_relaxed)) continue;
+        uint64_t b = atomic_exchange(&g_acls[k].b, 0), n = atomic_exchange(&g_acls[k].n, 0);
+        for (int j = 0; j < 3; j++) if (b > bb[j]) {
+            for (int m = 2; m > j; m--) { best[m] = best[m - 1]; bb[m] = bb[m - 1]; bn[m] = bn[m - 1]; }
+            best[j] = k; bb[j] = b; bn[j] = n; break;
+        }
+    }
+    size_t at = 0; top[0] = 0;
+    for (int j = 0; j < 3 && best[j] >= 0 && at + 1 < topn; j++) {
+        tl_jclass *c = atomic_load_explicit(&g_acls[best[j]].c, memory_order_relaxed);
+        int w = snprintf(top + at, topn - at, "%s%s x%llu (%llu KiB)", j ? ", " : "", c && c->name ? c->name : "?",
+                         (unsigned long long)bn[j], (unsigned long long)(bb[j] >> 10));
+        if (w < 0) break;
+        at += (size_t)w;
+    }
+}
+
 static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
 {
+    alloc_note(cls, sizeof(jobj), 1);
     jobj *o = calloc(1, sizeof(*o));
     o->refs = 1;
     o->kind = kind;
@@ -153,7 +198,7 @@ jobj *tl_jni_new_object(tl_jclass *cls)
     jobj *o = obj_alloc(TL_K_OBJECT, cls);
     if (tl_dvm && cls && cls->dvm) {
         uint32_t n = tl_dvm->instance_slots(cls);
-        if (n) { o->fields = calloc(n, sizeof(jvalue)); o->nfields = n; }
+        if (n) { o->fields = calloc(n, sizeof(jvalue)); o->nfields = n; alloc_note(cls, (uint64_t)n * sizeof(jvalue), 0); }
     }
     return o;
 }
@@ -162,6 +207,7 @@ jobj *tl_jni_new_string(const char *utf8)
 {
     jobj *o = obj_alloc(TL_K_STRING, tl_jni_class("java/lang/String"));
     o->str.utf8 = strdup(utf8 ? utf8 : "");
+    alloc_note(o->cls, strlen(o->str.utf8) + 1, 0);
     return o;
 }
 
@@ -179,6 +225,7 @@ jobj *tl_jni_new_prim_array(char etype, uint32_t len)
     jobj *o = obj_alloc(TL_K_PRIM_ARRAY, tl_jni_class(cn));
     o->arr.esz = esz_of(etype); o->arr.etype = etype; o->arr.len = len;
     o->arr.data = calloc(len ? len : 1, o->arr.esz);
+    alloc_note(o->cls, (uint64_t)(len ? len : 1) * o->arr.esz, 0);
     return o;
 }
 
@@ -189,6 +236,7 @@ jobj *tl_jni_new_obj_array(tl_jclass *elem, uint32_t len)
     jobj *o = obj_alloc(TL_K_OBJ_ARRAY, tl_jni_class(cn));
     o->oarr.len = len;
     o->oarr.v = calloc(len ? len : 1, sizeof(jobj *));
+    alloc_note(o->cls, (uint64_t)(len ? len : 1) * sizeof(jobj *), 0);
     return o;
 }
 
