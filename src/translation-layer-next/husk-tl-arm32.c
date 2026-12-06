@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -839,6 +840,40 @@ static void log_java_throw(tl_jmeth *m)
     tl_jni_set_pending(e);
 }
 
+/* Gamevil's font helper (com.gamevil.nexus2.NexusFont) makes the game's text into a Java string with
+ * new String(bytes, "KSC5601") or "UTF-16LE", and quietly leaves the string empty when the runtime has no such charset.
+ * Husk's has no KSC5601 (Korean EUC-KR / CP949), so every word-wrapped box (dialogue, descriptions) came out blank while
+ * single-line labels drew. Its byte-array setters are done here instead, with iOS's own decoders, into the field they set. */
+static bool nexus_font_string(tl_jmeth *m, const jvalue *args)
+{
+    if (!m || !m->name || !m->cls || strncmp(m->name, "GFA_SetStringFrom", 17)) return false;
+    bool ksc = !strcmp(m->name + 17, "KSC5601"), u16 = !strcmp(m->name + 17, "Unicode");
+    if ((!ksc && !u16) || m->nargs != 1) return false;
+    jobj *b = args[0].l;
+    if (!b || b->kind != TL_K_PRIM_ARRAY || !b->arr.data) return false;
+    const uint8_t *p = b->arr.data;
+    uint32_t n = b->arr.len, k = 0;
+    if (ksc) while (k < n && p[k]) k++;
+    else while (k + 1 < n && (p[k] || p[k + 1])) k += 2;
+    CFStringRef s = CFStringCreateWithBytes(NULL, p, (CFIndex)k, ksc ? kCFStringEncodingDOSKorean : kCFStringEncodingUTF16LE, false);
+    if (!s && ksc) s = CFStringCreateWithBytes(NULL, p, (CFIndex)k, kCFStringEncodingEUC_KR, false);
+    if (!s) return false;
+    CFIndex max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    char *u = malloc((size_t)max);
+    bool ok = u && CFStringGetCString(s, u, max, kCFStringEncodingUTF8);
+    CFRelease(s);
+    jvalue *slot = NULL;
+    if (ok) {
+        tl_jfield *f = tl_jni_field(m->cls, "g_strConv", "Ljava/lang/String;", true);
+        slot = f && m->cls->mirror ? tl_jni_field_slot(m->cls->mirror, f) : NULL;
+        if (slot) slot->l = tl_jni_new_string(u);
+    }
+    static _Atomic int said;
+    if (slot && !atomic_exchange(&said, 1)) tl_log_line("a32: NexusFont text decoded here (%s), first: \"%.60s\"", ksc ? "KSC5601" : "UTF-16LE", u);
+    free(u);
+    return slot != NULL;
+}
+
 /* Call<Type>Method{,V,A}: kind 0 virtual (obj, mid, ...), 1 nonvirtual (obj, clazz, mid, ...), 2 static (clazz, mid, ...) */
 static uint32_t jni_call_method(int kind, int form)
 {
@@ -850,6 +885,7 @@ static uint32_t jni_call_method(int kind, int form)
     memset(args, 0, sizeof(args));
     uint32_t list = kind == 1 ? load32(CPU.r[R_SP]) : CPU.r[3];
     jni_args(m, form, kind == 1 ? 4 : 3, list, args);
+    if (kind == 2 && nexus_font_string(m, args)) return 0;
     jvalue r = tl_jni_invoke(self, m, kind == 1, args);
     if (tl_jni_pending()) log_java_throw(m);
     return pack_ret(m, r);
