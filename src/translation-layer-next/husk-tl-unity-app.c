@@ -4,6 +4,7 @@
 #include "husk-console-host.h"
 
 #include <dlfcn.h>
+#include <malloc/malloc.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -178,6 +179,16 @@ static void *heartbeat_thread(void *arg)
         tl_log_line("unity: alive: %lu frames (+%lu)", f, f - last);
 #endif
         last = f;
+        /* every 3 s after the first 20: what Java allocated (never freed: no collector) and what malloc holds, to tell a Java leak
+         * from a native or graphics one */
+        if (tick >= 40) {
+            uint64_t jo = 0, jb = 0; char top[400];
+            tl_jni_alloc_report(&jo, &jb, top, sizeof(top));
+            malloc_statistics_t ms = { 0 };
+            malloc_zone_statistics(NULL, &ms);
+            tl_log_line("mem: Java +%llu objects (+%llu KiB) in 3s%s%s; malloc in use %zu MiB",
+                        (unsigned long long)jo, (unsigned long long)(jb >> 10), top[0] ? "; most: " : "", top, ms.size_in_use >> 20);
+        }
         { extern volatile struct { uint64_t count, x21, impl, mask; } tl_va_clobber;
           static uint64_t seen;
           if (tl_va_clobber.count != seen) {
