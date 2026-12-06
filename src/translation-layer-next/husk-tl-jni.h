@@ -84,6 +84,7 @@ void *tl_jni_env(void);
 /* ---------------------------------------------------------------- objects */
 
 jobj *tl_jni_new_object(tl_jclass *cls);
+void tl_jni_alloc_report(uint64_t *objs, uint64_t *bytes, char *top, size_t topn);
 jobj *tl_jni_new_string(const char *utf8);
 const char *tl_jni_string(const jobj *s);                     /* NULL for NULL / not a string */
 jobj *tl_jni_new_prim_array(char etype, uint32_t len);
