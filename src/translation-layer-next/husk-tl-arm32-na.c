@@ -200,13 +200,88 @@ static void after_cocos_text(jobj *self, const jvalue *a)
  * nothing, from one they return without reading. Gamevil's NexusFont runs in that mode in a 16-bit game (Soccer
  * Superstars: r5 g6 b5) -- it draws each glyph into an RGB_565 bitmap and reads it back through a ShortBuffer -- so
  * all of its system-font text came out blank. After the framework's method returns, the missing case is done here. */
-static int bitmap_is_565(jobj *bm)
+static int bitmap_config(jobj *bm)   /* the Config's ordinal: 0 ALPHA_8, 1 RGB_565, 2 ARGB_4444, 3 ARGB_8888; -1 unknown */
 {
     jvalue cfg = tl_jni_get_field(bm, "mConfig", "Landroid/graphics/Bitmap$Config;");
-    if (!cfg.l) return 0;
+    if (!cfg.l) return -1;
     jvalue o = tl_jni_call((jobj *)cfg.l, "ordinal", "()I", NULL);
-    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
-    return o.i == 1;   /* ALPHA_8, RGB_565, ... */
+    if (tl_jni_pending()) { tl_jni_clear(); return -1; }
+    return o.i;
+}
+static int bitmap_is_565(jobj *bm) { return bitmap_config(bm) == 1; }
+static jobj *bitmap_pixels(jobj *bm, int32_t w, int32_t h, bool write, jobj *px);
+/* NexusFont: GFA_Init(w, h, bpp, colorkey, antialias, locale) once, and how often the drawing calls come */
+static void after_nexus_init(jobj *self, const jvalue *a)
+{
+    (void)self;
+    tl_log_line("nexusfont: GFA_Init %dx%d, %d bpp, colorkey %#x", a[0].i, a[1].i, a[2].i, a[3].i);
+}
+static void after_nexus_call(jobj *self, const jvalue *a)
+{
+    (void)self; (void)a;
+    static atomic_int n;
+    int k = atomic_fetch_add(&n, 1);
+    if (k == 0 || k == 100 || k == 10000) tl_log_line("nexusfont: %d drawing calls so far", k + 1);
+}
+/* the heap int[] behind an IntBuffer (IntBuffer.wrap), at its position; NULL for a direct one */
+static uint32_t *int_buffer_at(jobj *buf, int32_t *room)
+{
+    const char *cn = buf ? tl_jni_class_name(buf) : "?";
+    if (!strstr(cn, "IntBuffer")) return NULL;
+    jvalue hb = tl_jni_get_field(buf, "hb", "[I");
+    jobj *arr = (jobj *)hb.l;
+    if (!arr || arr->kind != TL_K_PRIM_ARRAY) return NULL;
+    int32_t off = tl_jni_get_field(buf, "offset", "I").i, pos = tl_jni_get_field(buf, "position", "I").i;
+    int32_t lim = tl_jni_get_field(buf, "limit", "I").i;
+    if (off < 0 || pos < 0 || (uint32_t)(off + pos) > arr->arr.len) return NULL;
+    *room = (lim > pos ? lim : (int32_t)arr->arr.len - off) - pos;
+    if ((uint32_t)(off + pos + *room) > arr->arr.len) *room = (int32_t)arr->arr.len - off - pos;
+    return (uint32_t *)arr->arr.data + off + pos;
+}
+/* say once why a copy was left to the framework: which config and buffer class it saw */
+static void copy_note(const char *what, jobj *bm, jobj *buf)
+{
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) >= 6) return;
+    tl_log_line("javaapp: Bitmap.%s: config %d, buffer %s; not handled here", what, bm ? bitmap_config(bm) : -1, buf ? tl_jni_class_name(buf) : "null");
+}
+/* ARGB_8888 into/from an IntBuffer. Android copies the bitmap's memory as it is: premultiplied R,G,B,A bytes, so each
+ * int (little-endian) reads 0xAABBGGRR. Husk's framework writes nothing to an IntBuffer and reads nothing from one;
+ * Gamevil's NexusFont in a 32-bit game draws its text into an ARGB_8888 bitmap and reads it back that way. */
+static bool copy_8888(jobj *bm, jobj *buf, bool to)
+{
+    if (bitmap_config(bm) != 3) return false;
+    int32_t room = 0;
+    uint32_t *p = int_buffer_at(buf, &room);
+    if (!p) return false;
+    int32_t w = tl_jni_get_field(bm, "mWidth", "I").i, h = tl_jni_get_field(bm, "mHeight", "I").i;
+    if (w <= 0 || h <= 0) return false;
+    int32_t n = w * h < room ? w * h : room;
+    jobj *px;
+    if (to) {
+        if (!(px = bitmap_pixels(bm, w, h, false, NULL))) return false;
+        const uint32_t *s = (const uint32_t *)px->arr.data;
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t c = s[i], a = c >> 24, r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+            if (a != 255) { r = r * a / 255; g = g * a / 255; b = b * a / 255; }
+            p[i] = a << 24 | b << 16 | g << 8 | r;
+        }
+    } else {
+        if (!(px = tl_jni_new_prim_array('I', (uint32_t)(w * h)))) return false;
+        uint32_t *d = (uint32_t *)px->arr.data;
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t c = p[i], a = c >> 24, r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
+            if (a && a != 255) { r = r * 255 / a; g = g * 255 / a; b = b * 255 / a; if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255; }
+            d[i] = a << 24 | r << 16 | g << 8 | b;
+        }
+        bitmap_pixels(bm, w, h, true, px);
+    }
+    int32_t pos = tl_jni_get_field(buf, "position", "I").i;
+    jvalue np; np.j = 0; np.i = pos + n;
+    tl_jni_set_field(buf, "position", "I", np);
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: a 32-bit bitmap copied %s an IntBuffer (%dx%d): done by Husk's own copy", to ? "to" : "from", w, h);
+    return true;
 }
 /* the heap array behind a ShortBuffer, and where in it the buffer's position is; NULL for a direct one */
 static int16_t *short_buffer_at(jobj *buf, int32_t *room)
@@ -235,10 +310,12 @@ static jobj *bitmap_pixels(jobj *bm, int32_t w, int32_t h, bool write, jobj *px)
 }
 static void after_copy_to_buffer(jobj *self, const jvalue *a)
 {
-    if (!self || !a[0].l || !bitmap_is_565(self)) return;
+    if (!self || !a[0].l) return;
+    if (copy_8888(self, (jobj *)a[0].l, true)) return;
+    if (!bitmap_is_565(self)) { copy_note("copyPixelsToBuffer", self, (jobj *)a[0].l); return; }
     int32_t room = 0;
     int16_t *dst = short_buffer_at((jobj *)a[0].l, &room);
-    if (!dst) return;
+    if (!dst) { copy_note("copyPixelsToBuffer", self, (jobj *)a[0].l); return; }
     int32_t w = tl_jni_get_field(self, "mWidth", "I").i, h = tl_jni_get_field(self, "mHeight", "I").i;
     if (w <= 0 || h <= 0) return;
     jobj *px = bitmap_pixels(self, w, h, false, NULL);
@@ -257,7 +334,9 @@ static void after_copy_to_buffer(jobj *self, const jvalue *a)
 }
 static void after_copy_from_buffer(jobj *self, const jvalue *a)
 {
-    if (!self || !a[0].l || !bitmap_is_565(self)) return;
+    if (!self || !a[0].l) return;
+    if (copy_8888(self, (jobj *)a[0].l, false)) return;
+    if (!bitmap_is_565(self)) return;
     int32_t room = 0;
     int16_t *src = short_buffer_at((jobj *)a[0].l, &room);
     if (!src) return;
@@ -283,6 +362,9 @@ dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;
+    if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_Init") && !strcmp(sig, "(IIIIZI)Z")) return after_nexus_init;
+    if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && (!strcmp(name, "GFA_DrawFont") || !strcmp(name, "GFA_GetPixels32") || !strcmp(name, "GFA_GetPixels16")))
+        return after_nexus_call;
     if (!strcmp(cls, "android/graphics/Bitmap") && !strcmp(sig, "(Ljava/nio/Buffer;)V")) {
         if (!strcmp(name, "copyPixelsToBuffer")) return after_copy_to_buffer;
         if (!strcmp(name, "copyPixelsFromBuffer")) return after_copy_from_buffer;
