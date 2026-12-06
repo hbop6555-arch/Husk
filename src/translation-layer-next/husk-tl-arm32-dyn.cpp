@@ -84,10 +84,25 @@ ExclusiveMonitor *g_monitor;
 std::atomic<std::size_t> g_next_id{0};
 std::atomic<bool> g_broken{false};
 std::once_flag g_once;
+/* Bumped when the guest space is reset for another game (husk_native_unload): a Jit compiled for the old game's code
+ * clears its cache before it runs again. */
+std::atomic<unsigned> g_gen{0};
+/* Processor ids of Jits whose thread ended, for the next thread: games started one after another in a session would
+ * otherwise use up the exclusive monitor's kMaxJits slots. */
+std::mutex g_ids_lk;
+std::vector<std::size_t> g_free_ids;
 
 struct Env final : A32::UserCallbacks {
     std::unique_ptr<A32::Jit> jit;
     a32dyn_cpu *cpu = nullptr;
+    std::size_t id = 0;
+    unsigned gen = 0;
+    ~Env()
+    {
+        jit.reset();
+        std::lock_guard<std::mutex> g(g_ids_lk);
+        g_free_ids.push_back(id);
+    }
     bool done = false;
     int warned = 0;
 
@@ -167,6 +182,14 @@ struct Env final : A32::UserCallbacks {
 
     void ExceptionRaised(A32::VAddr pc, A32::Exception e) override
     {
+        /* a thread that faults every frame would fill the log: the first 8 in full, then one line per 2000 */
+        static std::atomic<unsigned> n_faults{0};
+        unsigned n = n_faults.fetch_add(1);
+        if (n >= 8) {
+            if (n % 2000 == 0) tl_log_line("a32dyn: %u guest exceptions so far (latest %d at %#x, lr %#x)", n + 1, (int)e, pc, jit->Regs()[14]);
+            stop();
+            return;
+        }
         tl_log_line("a32dyn: guest exception %d at %#x (lr %#x)", (int)e, pc, jit->Regs()[14]);
         {
             std::uint32_t r[16];
@@ -225,12 +248,19 @@ thread_local std::size_t t_depth;
 Env *env_for_depth(std::size_t depth)
 {
     while (t_pool.size() <= depth) {
-        std::size_t id = g_next_id.fetch_add(1);
+        std::size_t id = kMaxJits;
+        {
+            std::lock_guard<std::mutex> g(g_ids_lk);
+            if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
+        }
+        if (id == kMaxJits) id = g_next_id.fetch_add(1);
         if (id >= kMaxJits) {
             tl_log_line("a32dyn: more than %zu guest call stacks at once", kMaxJits);
             return nullptr;
         }
         auto e = std::make_unique<Env>();
+        e->id = id;
+        e->gen = g_gen.load();
         A32::UserConfig conf;
         conf.callbacks = e.get();
         conf.processor_id = id;
@@ -276,6 +306,11 @@ extern "C" void a32dyn_init(std::uint8_t *mem, std::uint32_t size, a32dyn_svc_fn
     });
 }
 
+extern "C" void a32dyn_new_session(void)
+{
+    g_gen.fetch_add(1);
+}
+
 extern "C" bool a32dyn_ready(void)
 {
     return g_mem && !g_broken;
@@ -286,6 +321,7 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     if (!a32dyn_ready()) return false;
     Env *e = env_for_depth(t_depth);
     if (!e) return false;
+    if (unsigned g = g_gen.load(); e->gen != g) { e->jit->ClearCache(); e->jit->Reset(); e->gen = g; }
 
     auto &R = e->jit->Regs();
     for (int i = 0; i < 16; i++) R[i] = cpu->r[i];
