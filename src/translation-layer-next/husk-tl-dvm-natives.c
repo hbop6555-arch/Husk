@@ -2279,8 +2279,19 @@ NAT(System_load)
     return !tl_jni_pending();
 }
 
+/* Message.peekData: the framework's (from Husk 3.4) is a generated stub that returns null. Android returns the Bundle
+ * given to setData, or null. Football Heroes' RGAlertView reads its title and text through it and crashed on null. */
+NAT(Message_peekData)
+{
+    (void)a;
+    if (!self) return npe("Message");
+    *ret = tl_jni_get_field(self, "data", "Landroid/os/Bundle;");
+    return !tl_jni_pending();
+}
+
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;
