@@ -1234,10 +1234,11 @@ static uint32_t jcall(int id, uint32_t *a)
         const char *s = (const char *)host(a[1]);
         if (!s) s = "";
         /* Husk's Java has no collector, so every string made here stays: Soccer makes ~3.8k a second (its labels,
-         * again each frame), over 1 GiB an hour. A String can't change, so the same short text gets the same object. */
+         * again each frame), over 1 GiB an hour. A String can't change, so the same text (up to 4 KiB; 64k slots, so
+         * fewer collisions push out a text still in use) gets the same object. */
         size_t len = strlen(s);
-        if (len <= 256) {
-            enum { NSC = 8192 };
+        if (len <= 4096) {
+            enum { NSC = 65536 };
             static jobj *cache[NSC];
             static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
             uint32_t h = 2166136261u;
