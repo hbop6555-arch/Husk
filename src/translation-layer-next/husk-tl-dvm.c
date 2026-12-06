@@ -515,6 +515,7 @@ static bool attach(tl_jclass *jc)
                 }
                 if (m->flags & 0x100 /* native */) m->intrinsic = dvm_intrinsic(name, m->name, m->sig);
                 else { dvm_native_fn dvm_fast_path(const char *, const char *, const char *); m->intrinsic = dvm_fast_path(name, m->name, m->sig); }
+                m->post = dvm_post_hook(name, m->name, m->sig);
             }
         }
     }
@@ -1033,6 +1034,7 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
         }
     }
     bool ok = dvm_call_inner(m, self, params, ret);
+    if (ok && m->post) m->post(self, params);
     t_depth--;
     return ok;
 }
