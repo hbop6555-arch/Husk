@@ -824,11 +824,27 @@ static void *resolve_imp(const char *name)
     if (!strncmp(name, "AAsset", 6) && strstr(name, "open")) fn = (void *)(uintptr_t)wrap_asset_open;
     else if (!strcmp(name, "ALooper_pollOnce")) fn = (void *)(uintptr_t)wrap_looper_poll;
     int i = intern_imp(name, fn, 0);
-    if (i >= 0 && strncmp(name, "egl", 3) && strncmp(name, "__aeabi_", 8) && strncmp(name, "pthread_", 8)
-        && name[0] != 'A' && strncmp(name, "__cxa_", 6) && strncmp(name, "__gnu_", 6)
+    /* pthread_* and the NDK's A* names are logged too: AAssetManager_fromJava and pthread_exit hid here as silent stubs */
+    if (i >= 0 && strncmp(name, "egl", 3) && strncmp(name, "__aeabi_", 8)
+        && strncmp(name, "__cxa_", 6) && strncmp(name, "__gnu_", 6)
         && strncmp(name, "_Unwind", 7))
         tl_log_line("a32: import %s stubbed", name);
     return i >= 0 ? (void *)(uintptr_t)imp_va(i) : NULL;
+}
+
+/* dlsym(handle, name) for a name no loaded guest library exports: a guest-callable slot when Husk implements it (the GL
+ * bridge's functions, libc, the NDK), 0 otherwise -- never a stub, since a game decides from NULL whether a feature is
+ * there (Score! looks up glMapBufferOES by name). */
+uint32_t tl_a32_known_import(const char *name);
+uint32_t tl_a32_known_import(const char *name)
+{
+    if (!name || !*name) return 0;
+    uint32_t dva = a32x_data(name);
+    if (dva) return dva;
+    void *xd = NULL;
+    bool known = a32x_find(name, &xd) != NULL;
+    for (int i = 0; !known && i < Gnimp; i++) if (!strcmp(Gimp_name[i], name) && Gimp_fn[i] != (void *)(uintptr_t)wrap_ok) known = true;
+    return known ? (uint32_t)(uintptr_t)resolve_imp(name) : 0;
 }
 
 /* ------------------------------------------------------------------ JNI 32-bit */
@@ -1216,8 +1232,26 @@ static uint32_t jcall(int id, uint32_t *a)
     case 166: case 225: a32x_free(a[2]); return 0;                    /* ReleaseStringChars, ReleaseStringCritical */
     case J_NewStringUTF: {
         const char *s = (const char *)host(a[1]);
-        a32x_note(A32X_JSTRING, s ? strlen(s) : 0);
-        return to_h(tl_jni_new_string(s ? s : ""));
+        if (!s) s = "";
+        /* Husk's Java has no collector, so every string made here stays: Soccer makes ~3.8k a second (its labels,
+         * again each frame), over 1 GiB an hour. A String can't change, so the same short text gets the same object. */
+        size_t len = strlen(s);
+        if (len <= 256) {
+            enum { NSC = 8192 };
+            static jobj *cache[NSC];
+            static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+            uint32_t h = 2166136261u;
+            for (size_t i = 0; i < len; i++) h = (h ^ (uint8_t)s[i]) * 16777619u;
+            uint32_t k = h % NSC;
+            pthread_mutex_lock(&lk);
+            jobj *o = cache[k];
+            const char *u = o ? tl_jni_string(o) : NULL;
+            if (!(u && !strcmp(u, s))) { o = tl_jni_new_string(s); cache[k] = o; a32x_note(A32X_JSTRING, len); }
+            pthread_mutex_unlock(&lk);
+            return to_h(o);
+        }
+        a32x_note(A32X_JSTRING, len);
+        return to_h(tl_jni_new_string(s));
     }
     case 168: {                                                       /* GetStringUTFLength */
         const char *u = tl_jni_string(from_h(a[1]));
