@@ -9,6 +9,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -813,6 +814,31 @@ static void jni_args(tl_jmeth *m, int form, int first_reg, uint32_t list, jvalue
     }
 }
 
+/* A Java method the game called threw: what and where, for the first few (the game usually clears it and carries on
+ * with an empty result, which shows up as something missing, not as an error). The exception stays pending. */
+static void log_java_throw(tl_jmeth *m)
+{
+    static _Atomic int shown;
+    jobj *e = tl_jni_pending_object();
+    if (!e || atomic_fetch_add(&shown, 1) >= 25) return;
+    char buf[400];
+    tl_log_line("a32: %s.%s%s threw %s", m && m->cls && m->cls->name ? m->cls->name : "?", m && m->name ? m->name : "?",
+                m && m->sig ? m->sig : "", tl_dvm_describe_pending(buf, sizeof(buf)) ? buf : "?");
+    tl_jni_clear();
+    jvalue a[1], st; a[0].j = 0; a[0].l = e;
+    if (tl_dvm_call_static("android/util/Log", "getStackTraceString", "(Ljava/lang/Throwable;)Ljava/lang/String;", a, &st)) {
+        const char *tx = tl_jni_string(st.l);
+        for (int ln = 0; tx && *tx && ln < 12; ln++) {
+            const char *nl = strchr(tx, '\n');
+            if (ln) tl_log_line("a32:   %.*s", nl ? (int)(nl - tx) : (int)strlen(tx), tx);
+            if (!nl) break;
+            tx = nl + 1;
+        }
+    }
+    tl_jni_clear();
+    tl_jni_set_pending(e);
+}
+
 /* Call<Type>Method{,V,A}: kind 0 virtual (obj, mid, ...), 1 nonvirtual (obj, clazz, mid, ...), 2 static (clazz, mid, ...) */
 static uint32_t jni_call_method(int kind, int form)
 {
@@ -824,7 +850,9 @@ static uint32_t jni_call_method(int kind, int form)
     memset(args, 0, sizeof(args));
     uint32_t list = kind == 1 ? load32(CPU.r[R_SP]) : CPU.r[3];
     jni_args(m, form, kind == 1 ? 4 : 3, list, args);
-    return pack_ret(m, tl_jni_invoke(self, m, kind == 1, args));
+    jvalue r = tl_jni_invoke(self, m, kind == 1, args);
+    if (tl_jni_pending()) log_java_throw(m);
+    return pack_ret(m, r);
 }
 
 static uint32_t jni_new_object(int form)
@@ -838,6 +866,7 @@ static uint32_t jni_new_object(int form)
         memset(args, 0, sizeof(args));
         jni_args(m, form, 3, CPU.r[3], args);
         tl_jni_invoke(o, m, true, args);
+        if (tl_jni_pending()) log_java_throw(m);
     }
     return to_h(o);
 }
