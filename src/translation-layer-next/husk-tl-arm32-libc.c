@@ -747,7 +747,12 @@ static const char *gpath(uint32_t va, char *buf, size_t n)
     if (!strncmp(p, "/data/data/", 11)) {
         const char *h = strstr(p, "/private/var/");
         if (!h) h = strstr(p, "/var/mobile/");
-        if (h) { snprintf(buf, n, "%s", h); return buf; }
+        if (h) {
+            /* that file, or a new one in that folder; otherwise the usual mapping */
+            char dir[1100]; snprintf(dir, sizeof(dir), "%s", h);
+            char *slash = strrchr(dir, '/'); if (slash && slash != dir) *slash = 0;
+            if (access(h, F_OK) == 0 || access(dir, F_OK) == 0) { snprintf(buf, n, "%s", h); return buf; }
+        }
     }
     return tl_path_resolve(p, buf, n);
 }
@@ -1028,21 +1033,42 @@ static void x_closedir(a32dyn_cpu *c, void *d)
     c->r[0] = 0;
 }
 /* mmap: memory in the guest, a file's bytes read into it (a game maps its data files read-only) */
+/* A file's mapping comes from the heap and goes back to it at munmap: Score! maps each stored asset (texture, sound) and
+ * unmaps it after loading, and page-aligned memory (tl_a32_alloc) is never given back, so the 256 MiB would run out.
+ * Anonymous mappings stay page-aligned (an allocator may count on that) and are kept. */
+#define MAX_FMAPS 4096
+static uint32_t g_fmaps[MAX_FMAPS];
+static pthread_mutex_t g_fmaps_lk = PTHREAD_MUTEX_INITIALIZER;
 static void x_mmap(a32dyn_cpu *c, void *d)
 {
     uint32_t len = c->r[1], flags = c->r[3];
     int fd = (int)ARG(c, 4);
     uint32_t off = ARG(c, 5);
-    uint32_t p = aligned_alloc32(4096, (len + 4095u) & ~4095u);
+    bool file = !(flags & 0x20) && fd >= 0;
+    uint32_t p = file ? a32x_malloc(len ? len : 1) : aligned_alloc32(4096, (len + 4095u) & ~4095u);
     if (!p) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }
     memset(H(p), 0, len);
-    if (!(flags & 0x20) && fd >= 0) {
+    if (file) {
         ssize_t r = pread(fd, H(p), len, (off_t)off);
-        (void)r;
+        if (r < 0) {
+            static atomic_int said;
+            if (atomic_fetch_add(&said, 1) < 8) tl_log_line("a32: mmap of fd %d at %u (%u bytes): read failed (%s)", fd, off, len, strerror(errno));
+        }
+        pthread_mutex_lock(&g_fmaps_lk);
+        for (int i = 0; i < MAX_FMAPS; i++) if (!g_fmaps[i]) { g_fmaps[i] = p; break; }
+        pthread_mutex_unlock(&g_fmaps_lk);
     }
     c->r[0] = p;
 }
-static void x_munmap(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
+static bool fmap_take(uint32_t va)   /* va is a file mapping of ours: forget it, and say so */
+{
+    bool ours = false;
+    pthread_mutex_lock(&g_fmaps_lk);
+    for (int i = 0; va && i < MAX_FMAPS; i++) if (g_fmaps[i] == va) { g_fmaps[i] = 0; ours = true; break; }
+    pthread_mutex_unlock(&g_fmaps_lk);
+    return ours;
+}
+static void x_munmap(a32dyn_cpu *c, void *d) { if (fmap_take(c->r[0])) a32x_free(c->r[0]); c->r[0] = 0; }
 
 /* ------------------------------------------------------------------ math (soft-float: floats in r0.., doubles in r0:r1, r2:r3) */
 
@@ -1266,7 +1292,7 @@ static void x_getspecific(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] < NKEYS ? 
 static void x_setspecific(a32dyn_cpu *c, void *d) { if (c->r[0] < NKEYS) t_keyval[c->r[0]] = c->r[1]; c->r[0] = 0; }
 
 /* threads: a guest pthread_t is a small number naming the host thread */
-typedef struct { uint32_t pc, arg, ret; pthread_t th; bool used; } gthread;
+typedef struct { uint32_t pc, arg, ret; pthread_t th; bool used, detached, done; } gthread;
 static gthread g_threads[1024];
 static pthread_mutex_t g_threads_lk = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint32_t t_self;
@@ -1274,7 +1300,14 @@ static void *gthread_main(void *p)
 {
     gthread *t = p;
     t_self = (uint32_t)(t - g_threads);
-    t->ret = (uint32_t)tl_a32_call(t->pc, t->arg, 0, 0, 0);
+    uint32_t r = (uint32_t)tl_a32_call(t->pc, t->arg, 0, 0, 0);
+    if (t->ret == 0) t->ret = r;   /* pthread_exit may have set it */
+    /* a detached thread's number is free once it ends (only join freed them: a game that starts a thread per request
+       ran out after 1023) */
+    pthread_mutex_lock(&g_threads_lk);
+    t->done = true;
+    if (t->detached) t->used = false;
+    pthread_mutex_unlock(&g_threads_lk);
     return NULL;
 }
 static void x_pthread_create(a32dyn_cpu *c, void *d)
@@ -1282,12 +1315,14 @@ static void x_pthread_create(a32dyn_cpu *c, void *d)
     pthread_mutex_lock(&g_threads_lk);
     uint32_t i;
     for (i = 1; i < 1024; i++) if (!g_threads[i].used) break;
-    if (i < 1024) { g_threads[i].used = true; g_threads[i].pc = c->r[2]; g_threads[i].arg = c->r[3]; g_threads[i].ret = 0; }
+    if (i < 1024) { g_threads[i].used = true; g_threads[i].pc = c->r[2]; g_threads[i].arg = c->r[3]; g_threads[i].ret = 0; g_threads[i].detached = g_threads[i].done = false; }
     pthread_mutex_unlock(&g_threads_lk);
     if (i >= 1024) { c->r[0] = 11; return; }
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 1u << 20);
+    bool det = c->r[1] && (ld32(c->r[1]) & 1);   /* bionic's attr: flags at 0, PTHREAD_ATTR_FLAG_DETACHED is 1 */
+    if (det) { g_threads[i].detached = true; pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); }
     int r = pthread_create(&g_threads[i].th, &a, gthread_main, &g_threads[i]);
     pthread_attr_destroy(&a);
     if (r) { g_threads[i].used = false; c->r[0] = 11; return; }
@@ -1306,7 +1341,13 @@ static void x_pthread_join(a32dyn_cpu *c, void *d)
 static void x_pthread_detach(a32dyn_cpu *c, void *d)
 {
     uint32_t i = c->r[0];
-    if (i && i < 1024 && g_threads[i].used) pthread_detach(g_threads[i].th);
+    pthread_mutex_lock(&g_threads_lk);
+    if (i && i < 1024 && g_threads[i].used && !g_threads[i].detached) {
+        pthread_detach(g_threads[i].th);
+        g_threads[i].detached = true;
+        if (g_threads[i].done) g_threads[i].used = false;
+    }
+    pthread_mutex_unlock(&g_threads_lk);
     c->r[0] = 0;
 }
 static void x_pthread_self(a32dyn_cpu *c, void *d)
@@ -1319,6 +1360,21 @@ static void x_pthread_self(a32dyn_cpu *c, void *d)
     c->r[0] = t_self;
 }
 static void x_pthread_equal(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] == c->r[1]; }
+/* pthread_exit(value): the thread's call into guest code ends here, as exit() ends one, and its start routine "returns"
+ * value to pthread_join. It was a stub that returned 0 -- into code that does not expect pthread_exit to come back
+ * (Score! imports it). */
+static void x_pthread_exit(a32dyn_cpu *c, void *d)
+{
+    uint32_t v = c->r[0];
+    if (t_self && t_self < 1024) g_threads[t_self].ret = v;
+    c->r[0] = v;
+    c->r[15] = tl_a32_sentinel();
+}
+/* pthread_attr_setdetachstate / getdetachstate: kept in the attr's flags word, as bionic does, for pthread_create */
+static void x_attr_setdetach(a32dyn_cpu *c, void *d) { uint32_t f = ld32(c->r[0]); st32(c->r[0], c->r[1] == 1 ? f | 1u : f & ~1u); c->r[0] = 0; }
+static void x_attr_getdetach(a32dyn_cpu *c, void *d) { if (c->r[1]) st32(c->r[1], ld32(c->r[0]) & 1u); c->r[0] = 0; }
+/* pthread_attr_getstacksize(attr, &size): the stack a guest thread gets here (x_pthread_create) */
+static void x_attr_getstacksize(a32dyn_cpu *c, void *d) { if (c->r[1]) st32(c->r[1], 1u << 20); c->r[0] = 0; }
 static void x_gettid(a32dyn_cpu *c, void *d) { uint64_t t = 0; pthread_threadid_np(NULL, &t); c->r[0] = (uint32_t)t; }
 static void x_getpid(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)getpid(); }
 static void x_sched_yield(a32dyn_cpu *c, void *d) { sched_yield(); c->r[0] = 0; }
@@ -1404,7 +1460,14 @@ static void x_sysconf(a32dyn_cpu *c, void *d)
 }
 static void x_getuid(a32dyn_cpu *c, void *d) { c->r[0] = 10100; }
 static void x_dlopen(a32dyn_cpu *c, void *d) { c->r[0] = 1; }
-static void x_dlsym(a32dyn_cpu *c, void *d) { c->r[0] = tl_a32_lookup(S(c->r[1])); }
+uint32_t tl_a32_known_import(const char *name);   /* husk-tl-arm32.c */
+static void x_dlsym(a32dyn_cpu *c, void *d)
+{
+    const char *n = S(c->r[1]);
+    uint32_t v = n ? tl_a32_lookup(n) : 0;
+    if (!v && n) v = tl_a32_known_import(n);   /* libGLESv2/libandroid/libc names: the import slot, if Husk has one */
+    c->r[0] = v;
+}
 static void x_dlerror(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
 static void x_cxa_guard_acquire(a32dyn_cpu *c, void *d) { uint8_t *g = H(c->r[0]); c->r[0] = g && !(g[0] & 1); }
 static void x_cxa_guard_release(a32dyn_cpu *c, void *d) { uint8_t *g = H(c->r[0]); if (g) g[0] = 1; }
@@ -1641,6 +1704,10 @@ static void x_fcntl(a32dyn_cpu *c, void *d)
     if (cmd == 3) { int r = fcntl(fd, F_GETFL); c->r[0] = r < 0 ? ret_errno(r) : linux_open_flags(r); return; }
     if (cmd == 4) { c->r[0] = ret_errno(fcntl(fd, F_SETFL, host_open_flags(c->r[2]) & (O_NONBLOCK | O_APPEND))); return; }
     if (cmd == 1 || cmd == 2) { c->r[0] = ret_errno(fcntl(fd, cmd, (int)c->r[2])); return; }
+    /* record locks (F_GETLK 5 / 12, F_SETLK(W) 6, 7, 13, 14): one process here, so nothing else holds one. F_GETLK
+     * says so in the guest's struct flock (short l_type at 0: F_UNLCK is 2): SQLite, built into Football Heroes,
+     * sets l_type = F_WRLCK, asks, and takes anything but F_UNLCK as a lock someone else holds. */
+    if ((cmd == 5 || cmd == 12) && H(c->r[2])) st16(c->r[2], 2);
     c->r[0] = 0;
 }
 static void x_ioctl(a32dyn_cpu *c, void *d)
@@ -2407,6 +2474,7 @@ static void x_AConfiguration_getCountry(a32dyn_cpu *c, void *d) { void (*f)(void
 
 static void x_AAssetManager_openDir(a32dyn_cpu *c, void *d) { void *(*f)(void *, const char *) = HOSTFN(void *(*)(void *, const char *), "AAssetManager_openDir"); c->r[0] = tl_a32_intern_host(f && S(c->r[1]) ? f(HP(c->r[0]), S(c->r[1])) : NULL); }
 static void x_AAssetDir_getNextFileName(a32dyn_cpu *c, void *d) { const char *(*f)(void *) = HOSTFN(const char *(*)(void *), "AAssetDir_getNextFileName"); void *h = HP(c->r[0]); const char *n = f && h ? f(h) : NULL; c->r[0] = n ? gconst(n) : 0; }
+static void x_AAssetDir_rewind(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AAssetDir_rewind"); void *h = HP(c->r[0]); if (f && h) f(h); }
 static void x_AAssetDir_close(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AAssetDir_close"); void *h = HP(c->r[0]); if (f && h) f(h); if (h) tl_a32_forget_host(c->r[0]); }
 static void x_AAsset_seek(a32dyn_cpu *c, void *d) { long (*f)(void *, long, int) = HOSTFN(long (*)(void *, long, int), "AAsset_seek"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h, (long)(int32_t)c->r[1], (int)c->r[2]) : (uint32_t)-1; }
 static void x_AAsset_getRemainingLength(a32dyn_cpu *c, void *d) { long (*f)(void *) = HOSTFN(long (*)(void *), "AAsset_getRemainingLength"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h) : 0; }
@@ -2546,6 +2614,9 @@ static const xent g_x[] = {
     { "AConfiguration_fromAssetManager", x_AConfiguration_fromAssetManager }, { "AConfiguration_getLanguage", x_AConfiguration_getLanguage },
     { "AConfiguration_getCountry", x_AConfiguration_getCountry }, { "AAssetManager_openDir", x_AAssetManager_openDir },
     { "AAssetDir_getNextFileName", x_AAssetDir_getNextFileName }, { "AAssetDir_close", x_AAssetDir_close },
+    { "AAssetDir_rewind", x_AAssetDir_rewind }, { "pthread_exit", x_pthread_exit }, { "pthread_attr_getstacksize", x_attr_getstacksize },
+    { "pthread_kill", x_ok }, { "pthread_setname_np", x_ok },
+    { "pthread_attr_setdetachstate", x_attr_setdetach }, { "pthread_attr_getdetachstate", x_attr_getdetach },
     { "AAsset_seek", x_AAsset_seek }, { "AAsset_seek64", x_AAsset_seek }, { "AAsset_getRemainingLength", x_AAsset_getRemainingLength },
     { "AAsset_openFileDescriptor", x_AAsset_openFileDescriptor }, { "ANativeWindow_setBuffersGeometry", x_null },
     { "ANativeWindow_getWidth", x_ANativeWindow_getWidth }, { "ANativeWindow_getHeight", x_ANativeWindow_getHeight },
