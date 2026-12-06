@@ -1879,6 +1879,30 @@ static void x_slCreateEngine(a32dyn_cpu *c, void *d)
     c->r[0] = 0;
 }
 
+/* ------------------------------------------------------------------ allocation stats */
+
+static _Atomic uint64_t g_nstat[A32X_NSTATS], g_bstat[A32X_NSTATS];
+static _Atomic int64_t g_stat_last;
+void a32x_note(int what, uint64_t bytes)
+{
+    if (what < 0 || what >= A32X_NSTATS) return;
+    atomic_fetch_add(&g_nstat[what], 1);
+    atomic_fetch_add(&g_bstat[what], bytes);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = ts.tv_sec, last = atomic_load(&g_stat_last);
+    if (!last) { atomic_compare_exchange_strong(&g_stat_last, &last, now); return; }
+    if (now - last < 10 || !atomic_compare_exchange_strong(&g_stat_last, &last, now)) return;
+    uint64_t n[A32X_NSTATS], b[A32X_NSTATS];
+    for (int i = 0; i < A32X_NSTATS; i++) { n[i] = atomic_exchange(&g_nstat[i], 0); b[i] = atomic_exchange(&g_bstat[i], 0); }
+    tl_log_line("a32: last %llds: %llu Java strings (%llu KiB), %llu Java arrays (%llu KiB), %llu texture uploads (%llu KiB), "
+                "%llu textures made, %llu deleted, %llu buffer uploads (%llu KiB)", (long long)(now - last),
+                (unsigned long long)n[A32X_JSTRING], (unsigned long long)(b[A32X_JSTRING] >> 10),
+                (unsigned long long)n[A32X_JARRAY], (unsigned long long)(b[A32X_JARRAY] >> 10),
+                (unsigned long long)n[A32X_TEXUPLOAD], (unsigned long long)(b[A32X_TEXUPLOAD] >> 10),
+                (unsigned long long)b[A32X_TEXGEN], (unsigned long long)b[A32X_TEXDEL],
+                (unsigned long long)n[A32X_BUFDATA], (unsigned long long)(b[A32X_BUFDATA] >> 10));
+}
+
 /* ------------------------------------------------------------------ GLES 1 and 2 */
 
 /* Each GL entry point by its signature: the return ('v' none, 'i' int, 'b' boolean, 's' string), then one letter per
@@ -1900,6 +1924,10 @@ static void gl_call(a32dyn_cpu *c, void *data)
         if (!e->fn) { e->missing = true; tl_log_line("a32: %s is not in the GL driver", e->name); }
     }
     if (!e->fn) { c->r[0] = 0; return; }
+    if (e->name[2] == 'T' && !strcmp(e->name, "glTexImage2D")) a32x_note(A32X_TEXUPLOAD, (uint64_t)ARG(c, 3) * ARG(c, 4) * 4);
+    else if (e->name[2] == 'G' && !strcmp(e->name, "glGenTextures")) a32x_note(A32X_TEXGEN, c->r[0]);
+    else if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteTextures")) a32x_note(A32X_TEXDEL, c->r[0]);
+    else if (e->name[2] == 'B' && !strcmp(e->name, "glBufferData")) a32x_note(A32X_BUFDATA, c->r[1]);
     uint64_t I[10] = { 0 };
     float Fv[8] = { 0 };
     int ni = 0, nf = 0, k = 0;
@@ -2299,6 +2327,73 @@ static void x_glUnmapBufferOES(a32dyn_cpu *c, void *d)
     c->r[0] = va ? 1 : 0;
 }
 
+/* ------------------------------------------------------------------ NDK: input queue, events, configuration, assets, window */
+
+/* Husk's own (husk-tl-bionic-ndk.c), on host handles: the queue and events of a NativeActivity, filled by tl_inq_touch */
+#define HOSTFN(T, name) ((T)tl_bionic_find(name))
+#define HP(v) tl_a32_hostptr(v)
+static void x_AInputQueue_attachLooper(a32dyn_cpu *c, void *d)
+{
+    void (*f)(void *, void *, int, void *, void *) = HOSTFN(void (*)(void *, void *, int, void *, void *), "AInputQueue_attachLooper");
+    if (f) f(HP(c->r[0]), HP(c->r[1]), (int)c->r[2], NULL, (void *)(uintptr_t)ARG(c, 4));   /* the glue's callback is NULL; data comes back from pollAll */
+}
+static void x_AInputQueue_detachLooper(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AInputQueue_detachLooper"); if (f) f(HP(c->r[0])); }
+static void x_AInputQueue_hasEvents(a32dyn_cpu *c, void *d) { int32_t (*f)(void *) = HOSTFN(int32_t (*)(void *), "AInputQueue_hasEvents"); c->r[0] = f ? (uint32_t)f(HP(c->r[0])) : 0; }
+static void x_AInputQueue_getEvent(a32dyn_cpu *c, void *d)
+{
+    int32_t (*f)(void *, void **) = HOSTFN(int32_t (*)(void *, void **), "AInputQueue_getEvent");
+    void *e = NULL;
+    int32_t r = f ? f(HP(c->r[0]), &e) : -1;
+    st32(c->r[1], e ? tl_a32_intern_host(e) : 0);
+    c->r[0] = (uint32_t)r;
+}
+static void x_AInputQueue_finishEvent(a32dyn_cpu *c, void *d)
+{
+    void (*f)(void *, void *, int) = HOSTFN(void (*)(void *, void *, int), "AInputQueue_finishEvent");
+    void *e = HP(c->r[1]);
+    if (f && e) f(HP(c->r[0]), e, (int)c->r[2]);
+    if (e) tl_a32_forget_host(c->r[1]);
+}
+#define EV_I32(nm) static void x_##nm(a32dyn_cpu *c, void *d) { int32_t (*f)(void *) = HOSTFN(int32_t (*)(void *), #nm); void *e = HP(c->r[0]); c->r[0] = f && e ? (uint32_t)f(e) : 0; }
+EV_I32(AInputEvent_getType) EV_I32(AInputEvent_getSource) EV_I32(AInputEvent_getDeviceId) EV_I32(AMotionEvent_getAction)
+EV_I32(AMotionEvent_getFlags) EV_I32(AMotionEvent_getMetaState) EV_I32(AMotionEvent_getButtonState) EV_I32(AKeyEvent_getAction)
+EV_I32(AKeyEvent_getKeyCode) EV_I32(AKeyEvent_getMetaState) EV_I32(AKeyEvent_getFlags) EV_I32(AKeyEvent_getRepeatCount)
+#undef EV_I32
+static void x_AMotionEvent_getPointerCount(a32dyn_cpu *c, void *d) { size_t (*f)(void *) = HOSTFN(size_t (*)(void *), "AMotionEvent_getPointerCount"); void *e = HP(c->r[0]); c->r[0] = f && e ? (uint32_t)f(e) : 0; }
+static void x_AMotionEvent_getPointerId(a32dyn_cpu *c, void *d) { int32_t (*f)(void *, size_t) = HOSTFN(int32_t (*)(void *, size_t), "AMotionEvent_getPointerId"); void *e = HP(c->r[0]); c->r[0] = f && e ? (uint32_t)f(e, c->r[1]) : 0; }
+#define EV_F(nm) static void x_##nm(a32dyn_cpu *c, void *d) { float (*f)(void *, size_t) = HOSTFN(float (*)(void *, size_t), #nm); void *e = HP(c->r[0]); c->r[0] = FB(f && e ? f(e, c->r[1]) : 0.0f); }
+EV_F(AMotionEvent_getX) EV_F(AMotionEvent_getY) EV_F(AMotionEvent_getRawX) EV_F(AMotionEvent_getRawY) EV_F(AMotionEvent_getPressure) EV_F(AMotionEvent_getSize)
+#undef EV_F
+static void x_AMotionEvent_getAxisValue(a32dyn_cpu *c, void *d) { float (*f)(void *, int32_t, size_t) = HOSTFN(float (*)(void *, int32_t, size_t), "AMotionEvent_getAxisValue"); void *e = HP(c->r[0]); c->r[0] = FB(f && e ? f(e, (int32_t)c->r[1], c->r[2]) : 0.0f); }
+static void x_AMotionEvent_getEventTime(a32dyn_cpu *c, void *d) { int64_t (*f)(void *) = HOSTFN(int64_t (*)(void *), "AMotionEvent_getEventTime"); void *e = HP(c->r[0]); R64(c, f && e ? (uint64_t)f(e) : 0); }
+
+static void x_AConfiguration_new(a32dyn_cpu *c, void *d) { void *(*f)(void) = HOSTFN(void *(*)(void), "AConfiguration_new"); c->r[0] = tl_a32_intern_host(f ? f() : NULL); }
+static void x_AConfiguration_delete(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AConfiguration_delete"); void *h = HP(c->r[0]); if (f && h) f(h); if (h) tl_a32_forget_host(c->r[0]); }
+static void x_AConfiguration_fromAssetManager(a32dyn_cpu *c, void *d) { void (*f)(void *, void *) = HOSTFN(void (*)(void *, void *), "AConfiguration_fromAssetManager"); if (f && HP(c->r[0])) f(HP(c->r[0]), HP(c->r[1])); }
+static void x_AConfiguration_getLanguage(a32dyn_cpu *c, void *d) { void (*f)(void *, char *) = HOSTFN(void (*)(void *, char *), "AConfiguration_getLanguage"); char *o = (char *)H(c->r[1]); if (o) { o[0] = 'e'; o[1] = 'n'; if (f && HP(c->r[0])) f(HP(c->r[0]), o); } }
+static void x_AConfiguration_getCountry(a32dyn_cpu *c, void *d) { void (*f)(void *, char *) = HOSTFN(void (*)(void *, char *), "AConfiguration_getCountry"); char *o = (char *)H(c->r[1]); if (o) { o[0] = 'U'; o[1] = 'S'; if (f && HP(c->r[0])) f(HP(c->r[0]), o); } }
+
+static void x_AAssetManager_openDir(a32dyn_cpu *c, void *d) { void *(*f)(void *, const char *) = HOSTFN(void *(*)(void *, const char *), "AAssetManager_openDir"); c->r[0] = tl_a32_intern_host(f && S(c->r[1]) ? f(HP(c->r[0]), S(c->r[1])) : NULL); }
+static void x_AAssetDir_getNextFileName(a32dyn_cpu *c, void *d) { const char *(*f)(void *) = HOSTFN(const char *(*)(void *), "AAssetDir_getNextFileName"); void *h = HP(c->r[0]); const char *n = f && h ? f(h) : NULL; c->r[0] = n ? gconst(n) : 0; }
+static void x_AAssetDir_close(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AAssetDir_close"); void *h = HP(c->r[0]); if (f && h) f(h); if (h) tl_a32_forget_host(c->r[0]); }
+static void x_AAsset_seek(a32dyn_cpu *c, void *d) { long (*f)(void *, long, int) = HOSTFN(long (*)(void *, long, int), "AAsset_seek"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h, (long)(int32_t)c->r[1], (int)c->r[2]) : (uint32_t)-1; }
+static void x_AAsset_getRemainingLength(a32dyn_cpu *c, void *d) { long (*f)(void *) = HOSTFN(long (*)(void *), "AAsset_getRemainingLength"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h) : 0; }
+static void x_AAsset_openFileDescriptor(a32dyn_cpu *c, void *d)
+{
+    int (*f)(void *, long *, long *) = HOSTFN(int (*)(void *, long *, long *), "AAsset_openFileDescriptor");
+    void *h = HP(c->r[0]);
+    long st = 0, ln = 0;
+    int fd = f && h ? f(h, &st, &ln) : -1;
+    if (fd >= 0) { st32(c->r[1], (uint32_t)st); st32(c->r[2], (uint32_t)ln); }
+    c->r[0] = (uint32_t)fd;
+}
+int tl_nwindow_width(void *window);
+int tl_nwindow_height(void *window);
+static void x_ANativeWindow_getWidth(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_width(HP(c->r[0])); }
+static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_height(HP(c->r[0])); }
+#undef HOSTFN
+#undef HP
+
 /* ------------------------------------------------------------------ the table */
 
 typedef struct { const char *name; a32x_fn fn; } xent;
@@ -2401,6 +2496,29 @@ static const xent g_x[] = {
     { "iswdigit", x_iswdigit }, { "iswprint", x_iswprint }, { "iswpunct", x_iswpunct }, { "iswspace", x_iswspace },
     { "iswxdigit", x_iswxdigit }, { "iswupper", x_iswupper }, { "iswlower", x_iswlower }, { "towlower", x_towlower },
     { "towupper", x_towupper }, { "glMapBufferOES", x_glMapBufferOES }, { "glUnmapBufferOES", x_glUnmapBufferOES },
+    { "AInputQueue_attachLooper", x_AInputQueue_attachLooper }, { "AInputQueue_detachLooper", x_AInputQueue_detachLooper },
+    { "AInputQueue_hasEvents", x_AInputQueue_hasEvents }, { "AInputQueue_getEvent", x_AInputQueue_getEvent },
+    { "AInputQueue_preDispatchEvent", x_null }, { "AInputQueue_finishEvent", x_AInputQueue_finishEvent },
+    { "AInputEvent_getType", x_AInputEvent_getType }, { "AInputEvent_getSource", x_AInputEvent_getSource },
+    { "AInputEvent_getDeviceId", x_AInputEvent_getDeviceId }, { "AMotionEvent_getAction", x_AMotionEvent_getAction },
+    { "AMotionEvent_getFlags", x_AMotionEvent_getFlags }, { "AMotionEvent_getMetaState", x_AMotionEvent_getMetaState },
+    { "AMotionEvent_getButtonState", x_AMotionEvent_getButtonState }, { "AMotionEvent_getPointerCount", x_AMotionEvent_getPointerCount },
+    { "AMotionEvent_getPointerId", x_AMotionEvent_getPointerId }, { "AMotionEvent_getX", x_AMotionEvent_getX },
+    { "AMotionEvent_getY", x_AMotionEvent_getY }, { "AMotionEvent_getRawX", x_AMotionEvent_getRawX },
+    { "AMotionEvent_getRawY", x_AMotionEvent_getRawY }, { "AMotionEvent_getPressure", x_AMotionEvent_getPressure },
+    { "AMotionEvent_getSize", x_AMotionEvent_getSize }, { "AMotionEvent_getAxisValue", x_AMotionEvent_getAxisValue },
+    { "AMotionEvent_getEventTime", x_AMotionEvent_getEventTime }, { "AKeyEvent_getAction", x_AKeyEvent_getAction },
+    { "AKeyEvent_getKeyCode", x_AKeyEvent_getKeyCode }, { "AKeyEvent_getMetaState", x_AKeyEvent_getMetaState },
+    { "AKeyEvent_getFlags", x_AKeyEvent_getFlags }, { "AKeyEvent_getRepeatCount", x_AKeyEvent_getRepeatCount },
+    { "AConfiguration_new", x_AConfiguration_new }, { "AConfiguration_delete", x_AConfiguration_delete },
+    { "AConfiguration_fromAssetManager", x_AConfiguration_fromAssetManager }, { "AConfiguration_getLanguage", x_AConfiguration_getLanguage },
+    { "AConfiguration_getCountry", x_AConfiguration_getCountry }, { "AAssetManager_openDir", x_AAssetManager_openDir },
+    { "AAssetDir_getNextFileName", x_AAssetDir_getNextFileName }, { "AAssetDir_close", x_AAssetDir_close },
+    { "AAsset_seek", x_AAsset_seek }, { "AAsset_seek64", x_AAsset_seek }, { "AAsset_getRemainingLength", x_AAsset_getRemainingLength },
+    { "AAsset_openFileDescriptor", x_AAsset_openFileDescriptor }, { "ANativeWindow_setBuffersGeometry", x_null },
+    { "ANativeWindow_getWidth", x_ANativeWindow_getWidth }, { "ANativeWindow_getHeight", x_ANativeWindow_getHeight },
+    { "ANativeActivity_finish", x_ok }, { "ANativeActivity_setWindowFlags", x_ok }, { "ANativeActivity_showSoftInput", x_ok },
+    { "ANativeActivity_hideSoftInput", x_ok },
     { "__husk_sl_ok", sl_ok }, { "__husk_sl_out0", sl_out0 }, { "__husk_sl_out00", sl_out00 },
     { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
     { "__husk_sl_set_play", sl_set_play }, { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_create", sl_create },
