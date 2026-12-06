@@ -594,6 +594,29 @@ typedef int32_t EGLint;
 #define EGL_NONE 0x3038
 
 static int64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+static int64_t cpu_ns(void) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+/* Where the render thread's time goes, logged every 5 s: queued events (touches), the app's onDrawFrame (wall clock and this
+ * thread's CPU: the difference is sleeping or waiting on a lock), the swap, and the wait for the next tick. */
+static struct { int64_t start, ev, draw, draw_cpu, swap, idle; int n; } FT;
+static void ft_report(void)
+{
+    int64_t t = now_ns();
+    if (!FT.start) { FT.start = t; return; }
+    if (t - FT.start < 5000000000ll) return;
+    if (FT.n) {
+        double n = FT.n, ms = 1e6;
+        jvalue iv = { 0 };
+        if (tl_dvm_defines_class("org/cocos2dx/lib/Cocos2dxRenderer")) {
+            iv = tl_jni_get_static("org/cocos2dx/lib/Cocos2dxRenderer", "animationInterval", "J");
+            if (tl_jni_pending()) { tl_jni_clear(); iv.j = 0; }
+        }
+        tl_log_line("javaapp: frame timing over %.1fs: %d frames (%.1f fps); per frame %.1f ms events, %.1f ms onDrawFrame (%.1f ms CPU), "
+                    "%.1f ms swap, %.1f ms idle%s%.1f ms",
+                    (t - FT.start) / 1e9, FT.n, FT.n * 1e9 / (t - FT.start), FT.ev / n / ms, FT.draw / n / ms, FT.draw_cpu / n / ms,
+                    FT.swap / n / ms, FT.idle / n / ms, iv.j ? "; cocos2d frame interval " : "", iv.j ? iv.j / ms : 0.0);
+    }
+    memset(&FT, 0, sizeof(FT)); FT.start = t;
+}
 
 static void log_pending(const char *where)
 {
@@ -1017,7 +1040,9 @@ static void *gl_main(void *arg)
         }
         if (app) {
             makeCurrent(dpy, surf, surf, app);
+            int64_t ft0 = now_ns();
             jvalue draw = tl_jni_call(A.gl_view, "huskBeginFrame", "()Z", NULL);
+            FT.ev += now_ns() - ft0;
             if (tl_jni_pending()) log_pending("a queued GL event");
             /* the view's surface changed size (laid out again: the app hid the bars, or turned): onSurfaceChanged again, as GLThread does */
             jvalue rs = tl_jni_call(A.gl_view, "huskTakeResize", "()J", NULL);
@@ -1031,7 +1056,9 @@ static void *gl_main(void *arg)
             }
             /* a new frame of views needs the scene under it again: what was swapped is gone */
             if (draw.z || fresh || atomic_exchange(&A.render_requested, false)) {
+                int64_t fd0 = now_ns(), fc0 = cpu_ns();
                 tl_jni_call(A.gl_renderer, "onDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", p1);
+                FT.draw += now_ns() - fd0; FT.draw_cpu += cpu_ns() - fc0; FT.n++;
                 if (tl_jni_pending()) log_pending("onDrawFrame");
                 drew = true;
             }
@@ -1044,13 +1071,16 @@ static void *gl_main(void *arg)
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, A.cfg.width, A.cfg.height);
             if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
+            int64_t fs0 = now_ns();
             swapBuffers(dpy, surf);
+            FT.swap += now_ns() - fs0;
             atomic_fetch_add(&A.frames, 1);
         }
         next += 1000000000ll / 60;
         int64_t late = now_ns() - next;
         if (late > 100000000ll) next = now_ns();
-        else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
+        else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); FT.idle += -late; }
+        if (app) ft_report();
     }
     return NULL;
 }
