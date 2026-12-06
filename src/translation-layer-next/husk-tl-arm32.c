@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -157,6 +156,29 @@ static void drop_h_locked(uint32_t i)
     Gpin[i] = 0;
     tl_jni_unref(o);
 }
+/* The handles a native method made for strings and primitive arrays (text bitmaps' pixel arrays, file buffers): local
+ * references, dropped when the method returns as on Android. Without that they stayed until the table of 65536 filled,
+ * holding every pixel array a game had read (Soccer Superstars lost ~700 MB in two minutes). Objects and classes are left
+ * alone: games from the Android 2.x days keep local jclass/jobject references in statics, which worked then. */
+static _Thread_local uint32_t *t_loc;
+static _Thread_local size_t t_nloc, t_cloc;
+static void local_note(uint32_t h, const jobj *o)
+{
+    if (o->kind != TL_K_STRING && o->kind != TL_K_PRIM_ARRAY) return;
+    if (t_nloc == t_cloc) {
+        size_t nc = t_cloc ? t_cloc * 2 : 256;
+        uint32_t *n = realloc(t_loc, nc * sizeof(*n));
+        if (!n) return;
+        t_loc = n; t_cloc = nc;
+    }
+    t_loc[t_nloc++] = h;
+}
+static void free_h(uint32_t h);
+static void locals_pop(size_t mark)
+{
+    while (t_nloc > mark) free_h(t_loc[--t_nloc]);
+}
+
 static uint32_t to_h(jobj *o)
 {
     if (!o) return 0;
@@ -177,6 +199,7 @@ static uint32_t to_h(jobj *o)
         Ghand[i] = o;
         o->refs++;
         hmap_put(o, i);
+        local_note(i, o);
     }
     pthread_mutex_unlock(&Gtab_lk);
     return i;
@@ -210,19 +233,28 @@ uint32_t tl_a32_intern_host(void *p)
 {
     if (!p) return 0;
     pthread_mutex_lock(&Gtab_lk);
-    int i;
-    for (i = 1; i < nHptr; i++) if (Hptr[i] == p) break;
+    int i, freed = 0;
+    for (i = 1; i < nHptr; i++) { if (Hptr[i] == p) break; if (!freed && !Hptr[i]) freed = i; }
     if (i >= nHptr) {
-        if (nHptr >= NHPTR) i = 0;
+        if (freed) { i = freed; Hptr[i] = p; }
+        else if (nHptr >= NHPTR) i = 0;
         else { i = nHptr++; Hptr[i] = p; }
     }
     pthread_mutex_unlock(&Gtab_lk);
     return (uint32_t)i;
 }
+/* a handle whose host object is gone (an input event finished, an asset closed): its slot can be used again */
+void tl_a32_forget_host(uint32_t h)
+{
+    pthread_mutex_lock(&Gtab_lk);
+    if (h && h < (uint32_t)nHptr) Hptr[h] = NULL;
+    pthread_mutex_unlock(&Gtab_lk);
+}
 void *tl_a32_hostptr(uint32_t h) { return h && h < NHPTR ? Hptr[h] : NULL; }
 uint32_t tl_a32_env_va(void) { return JNI_ENV; }
 uint32_t tl_a32_vm_va(void) { return JNI_VM; }
 uint32_t tl_a32_ref(jobj *o) { return to_h(o); }
+uint32_t tl_a32_global_ref(jobj *o) { uint32_t h = to_h(o); pin_h(h, true); return h; }
 
 void tl_a32_reset(void)
 {
@@ -564,6 +596,7 @@ static uint32_t wrap_asset_close(uint32_t ast, uint32_t a, uint32_t b, uint32_t 
     void (*cl)(void *) = tl_bionic_find("AAsset_close");
     void *h = tl_a32_hostptr(ast);
     if (cl && h) cl(h);
+    if (h) tl_a32_forget_host(ast);
     return 0;
 }
 static uint32_t wrap_asset_len(uint32_t ast, uint32_t a, uint32_t b, uint32_t c)
@@ -844,36 +877,6 @@ static void log_java_throw(tl_jmeth *m)
  * new String(bytes, "KSC5601") or "UTF-16LE", and quietly leaves the string empty when the runtime has no such charset.
  * Husk's has no KSC5601 (Korean EUC-KR / CP949), so every word-wrapped box (dialogue, descriptions) came out blank while
  * single-line labels drew. Its byte-array setters are done here instead, with iOS's own decoders, into the field they set. */
-static bool nexus_font_string(tl_jmeth *m, const jvalue *args)
-{
-    if (!m || !m->name || !m->cls || strncmp(m->name, "GFA_SetStringFrom", 17)) return false;
-    bool ksc = !strcmp(m->name + 17, "KSC5601"), u16 = !strcmp(m->name + 17, "Unicode");
-    if ((!ksc && !u16) || m->nargs != 1) return false;
-    jobj *b = args[0].l;
-    if (!b || b->kind != TL_K_PRIM_ARRAY || !b->arr.data) return false;
-    const uint8_t *p = b->arr.data;
-    uint32_t n = b->arr.len, k = 0;
-    if (ksc) while (k < n && p[k]) k++;
-    else while (k + 1 < n && (p[k] || p[k + 1])) k += 2;
-    CFStringRef s = CFStringCreateWithBytes(NULL, p, (CFIndex)k, ksc ? kCFStringEncodingDOSKorean : kCFStringEncodingUTF16LE, false);
-    if (!s && ksc) s = CFStringCreateWithBytes(NULL, p, (CFIndex)k, kCFStringEncodingEUC_KR, false);
-    if (!s) return false;
-    CFIndex max = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
-    char *u = malloc((size_t)max);
-    bool ok = u && CFStringGetCString(s, u, max, kCFStringEncodingUTF8);
-    CFRelease(s);
-    jvalue *slot = NULL;
-    if (ok) {
-        tl_jfield *f = tl_jni_field(m->cls, "g_strConv", "Ljava/lang/String;", true);
-        slot = f && m->cls->mirror ? tl_jni_field_slot(m->cls->mirror, f) : NULL;
-        if (slot) slot->l = tl_jni_new_string(u);
-    }
-    static _Atomic int said;
-    if (slot && !atomic_exchange(&said, 1)) tl_log_line("a32: NexusFont text decoded here (%s), first: \"%.60s\"", ksc ? "KSC5601" : "UTF-16LE", u);
-    free(u);
-    return slot != NULL;
-}
-
 /* Call<Type>Method{,V,A}: kind 0 virtual (obj, mid, ...), 1 nonvirtual (obj, clazz, mid, ...), 2 static (clazz, mid, ...) */
 static uint32_t jni_call_method(int kind, int form)
 {
@@ -885,7 +888,6 @@ static uint32_t jni_call_method(int kind, int form)
     memset(args, 0, sizeof(args));
     uint32_t list = kind == 1 ? load32(CPU.r[R_SP]) : CPU.r[3];
     jni_args(m, form, kind == 1 ? 4 : 3, list, args);
-    if (kind == 2 && nexus_font_string(m, args)) return 0;
     jvalue r = tl_jni_invoke(self, m, kind == 1, args);
     if (tl_jni_pending()) log_java_throw(m);
     return pack_ret(m, r);
@@ -1057,7 +1059,11 @@ static uint32_t jcall(int id, uint32_t *a)
     if (id >= 104 && id <= 112) return jni_set_field(false);
     if (id >= 145 && id <= 153) return jni_get_field(true);
     if (id >= 154 && id <= 162) return jni_set_field(true);
-    if (id >= 175 && id <= 182) return to_h(tl_jni_new_prim_array("ZBCSIJFD"[id - 175], a[1]));
+    if (id >= 175 && id <= 182) {
+        static const uint8_t esz[8] = { 1, 1, 2, 2, 4, 8, 4, 8 };
+        a32x_note(A32X_JARRAY, (uint64_t)a[1] * esz[id - 175]);
+        return to_h(tl_jni_new_prim_array("ZBCSIJFD"[id - 175], a[1]));
+    }
     if (id >= 183 && id <= 190) return jni_get_elements(a[1], a[2]);
     if (id >= 191 && id <= 198) return jni_release_elements(a[1], a[2], a[3]);
     if (id >= 199 && id <= 206) return jni_array_region(false);
@@ -1140,6 +1146,7 @@ static uint32_t jcall(int id, uint32_t *a)
     case 166: case 225: a32x_free(a[2]); return 0;                    /* ReleaseStringChars, ReleaseStringCritical */
     case J_NewStringUTF: {
         const char *s = (const char *)host(a[1]);
+        a32x_note(A32X_JSTRING, s ? strlen(s) : 0);
         return to_h(tl_jni_new_string(s ? s : ""));
     }
     case 168: {                                                       /* GetStringUTFLength */
@@ -1560,6 +1567,31 @@ static void trail_dump(int sig)
         }
     }
 }
+/* A fault inside guest code (Dynarmic's exception or a jump outside guest memory): the registers and this thread's last
+ * imports, the call that handed the game a bad pointer is usually among them. The first few only. */
+void tl_a32_fault_report(const char *what, const uint32_t *r);
+void tl_a32_fault_report(const char *what, const uint32_t *r)
+{
+    static _Atomic int n;
+    if (atomic_fetch_add(&n, 1) >= 6 || !r) return;
+    tl_log_line("a32: %s: pc %#x lr %#x sp %#x | r0 %#x r1 %#x r2 %#x r3 %#x r4 %#x r5 %#x r6 %#x r7 %#x r8 %#x r9 %#x r10 %#x r11 %#x r12 %#x",
+                what, r[15], r[14], r[13], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12]);
+    a32_trail *T = Tt;
+    if (!T || !T->n) return;
+    tl_log_line("a32:   this thread's last imports (oldest first):");
+    unsigned first = T->n > 12 ? T->n - 12 : 0;
+    for (unsigned i = first; i < T->n; i++) {
+        unsigned s = i % TRAIL;
+        int idx = T->idx[s];
+        char nm[112];
+        if (idx >= (int)JNI_SLOT) snprintf(nm, sizeof(nm), "JNI #%d", idx - (int)JNI_SLOT);
+        else if (idx >= (int)VM_SLOT) snprintf(nm, sizeof(nm), "JavaVM #%d", idx - (int)VM_SLOT);
+        else if (idx >= 0 && idx < Gnimp) snprintf(nm, sizeof(nm), "%s", Gimp_name[idx]);
+        else snprintf(nm, sizeof(nm), "import #%d", idx);
+        tl_log_line("a32:     %s(%#x, %#x, %#x, %#x) from %#x", nm, T->a[s][0], T->a[s][1], T->a[s][2], T->a[s][3], T->lr[s]);
+    }
+}
+
 static void trail_chain(const struct sigaction *old, int sig, siginfo_t *si, void *uc)
 {
     if (old->sa_flags & SA_SIGINFO) { if (old->sa_sigaction) old->sa_sigaction(sig, si, uc); return; }
@@ -2278,6 +2310,7 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     uint32_t sp = (base - 64u - (uint32_t)ne * 4u) & ~7u;
     for (int i = 0; i < ne; i++) store32(sp + (uint32_t)i * 4u, extra[i]);
     CPU.r[R_SP] = sp;
+    size_t mark = t_nloc;
     int32_t r = tl_a32_call(pc, rs[0], rs[1], rs[2], rs[3]);
     CPU.r[R_SP] = save_sp;
     char rk = m->shorty[0];
@@ -2288,6 +2321,7 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     else if (rk == 'C') ret->i = (uint16_t)r;
     else if (rk == 'S') ret->i = (int16_t)r;
     else ret->i = r;
+    locals_pop(mark);
     return !tl_jni_pending();
 }
 
