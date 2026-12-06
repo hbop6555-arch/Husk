@@ -1302,6 +1302,21 @@ void tl_javaapp_touch(int phase, int id, float x, float y)
     if (phase >= 0 && phase <= 3) tl_inq_touch(phase, id, x, y);   /* a 32-bit NativeActivity's queue (husk-tl-arm32-na.c) */
     union { float f; int32_t i; } fx, fy; fx.f = x; fy.f = y;
     pthread_mutex_lock(&A.q_lock);
+    /* A finger that moves again before the app took its last move updates that move, as Android batches moves per frame.
+     * Delivered one by one, iOS's 120 Hz moves piled up: Soccer Superstars' touch handler sleeps 35 ms on every event,
+     * so each second of dragging queued ~4 s of input (the "extreme input lag"). Moves only merge with the run of moves at
+     * the queue's end, so downs and ups keep their order. */
+    if (phase == 1) {
+        for (int k = A.qn - 4; k >= 0 && A.q[k] == 1; k -= 4)
+            if (A.q[k + 1] == id) {
+                A.q[k + 2] = fx.i; A.q[k + 3] = fy.i;
+                pthread_mutex_unlock(&A.q_lock);
+                static atomic_uint merged;
+                unsigned m = atomic_fetch_add(&merged, 1) + 1;
+                if (m == 1 || m % 1000 == 0) tl_log_line("javaapp: %u touch moves merged into ones still waiting (the app is slower than the touches)", m);
+                return;
+            }
+    }
     if (A.qn + 4 <= 4096) { A.q[A.qn++] = phase; A.q[A.qn++] = id; A.q[A.qn++] = fx.i; A.q[A.qn++] = fy.i; }
     pthread_mutex_unlock(&A.q_lock);
 }
