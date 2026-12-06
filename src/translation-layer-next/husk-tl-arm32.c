@@ -228,6 +228,18 @@ bool tl_a32_is_fn(const void *p) { return p && ((uintptr_t)p >> 32) == 0xA320000
 uint32_t tl_a32_va(const void *p) { return (uint32_t)(uintptr_t)p; }
 bool tl_a32_active(void) { return Gused; }
 uint8_t *tl_a32_host(uint32_t va) { return host(va); }
+/* Each mapped library's place and its .ARM.exidx table (PT_ARM_EXIDX), for dl_unwind_find_exidx: LLVM's unwinder in
+ * libc++_shared asks for the table of the library holding a pc when a C++ exception is thrown (Football Heroes Online). */
+#define MAX_MODS 64
+static struct { uint32_t lo, hi, exidx, exidx_n; } Gmods[MAX_MODS];
+static int nGmods;
+uint32_t tl_a32_find_exidx(uint32_t pc, uint32_t *count)
+{
+    for (int i = 0; i < nGmods; i++)
+        if (pc >= Gmods[i].lo && pc < Gmods[i].hi) { if (count) *count = Gmods[i].exidx_n; return Gmods[i].exidx; }
+    if (count) *count = 0;
+    return 0;
+}
 uint32_t tl_a32_alloc(uint32_t n) { return Gmem ? halloc(n) : 0; }
 uint32_t tl_a32_intern_host(void *p)
 {
@@ -1446,13 +1458,19 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
     if (!base) { tl_log_line("a32: no guest space for %s", name); return false; }
     uint32_t slide = base - (lo & ~0xFFFu);
 
-    uint32_t dyn_v = 0, dyn_sz = 0;
+    uint32_t dyn_v = 0, dyn_sz = 0, exidx_v = 0, exidx_sz = 0;
     for (int i = 0; i < eh.phnum; i++) {
         phdr32 p; memcpy(&p, file + eh.phoff + (size_t)i * eh.phentsize, sizeof(p));
         if (p.type == 1 && p.filesz) {
             uint32_t va = p.vaddr + slide;
             if (p.off + p.filesz <= flen) gwrite(va, file + p.off, p.filesz);
         } else if (p.type == 2) { dyn_v = p.vaddr + slide; dyn_sz = p.filesz; }
+        else if (p.type == 0x70000001u) { exidx_v = p.vaddr + slide; exidx_sz = p.memsz; }   /* PT_ARM_EXIDX */
+    }
+    if (nGmods < MAX_MODS) {
+        Gmods[nGmods].lo = base; Gmods[nGmods].hi = base + need;
+        Gmods[nGmods].exidx = exidx_v; Gmods[nGmods].exidx_n = exidx_sz / 8;
+        nGmods++;
     }
 
     uint32_t strtab = 0, symtab = 0, syment = 16, rel = 0, relsz = 0, pltrel = 0, jmprel = 0, pltrelsz = 0;
