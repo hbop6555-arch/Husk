@@ -153,8 +153,11 @@ struct Env final : A32::UserCallbacks {
         auto &R = jit->Regs();
         for (int i = 0; i < 16; i++) cpu->r[i] = R[i];
         cpu->cpsr = jit->Cpsr();
+        auto &X = jit->ExtRegs();   /* d0-d15, so setjmp/longjmp and the soft-float bridges see them */
+        for (int i = 0; i < 16; i++) cpu->d[i] = (std::uint64_t)X[2 * i] | ((std::uint64_t)X[2 * i + 1] << 32);
         bool end = g_svc ? g_svc(swi) : true;
         for (int i = 0; i < 15; i++) R[i] = cpu->r[i];
+        for (int i = 0; i < 16; i++) { X[2 * i] = (std::uint32_t)cpu->d[i]; X[2 * i + 1] = (std::uint32_t)(cpu->d[i] >> 32); }
         if (end) stop();
     }
 
@@ -235,6 +238,10 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     R[15] &= ~1u;
     e->jit->SetCpsr((cpu->cpsr & 0xF0000020u) | 0x10u); /* user mode; NZCV and T from the caller */
     e->jit->SetFpscr(cpu->fpscr);
+    {
+        auto &X = e->jit->ExtRegs();
+        for (int i = 0; i < 16; i++) { X[2 * i] = (std::uint32_t)cpu->d[i]; X[2 * i + 1] = (std::uint32_t)(cpu->d[i] >> 32); }
+    }
     e->cpu = cpu;
     e->done = false;
     e->jit->ClearHalt(HaltReason::UserDefined1);
@@ -252,6 +259,10 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     for (int i = 0; i < 16; i++) cpu->r[i] = R[i];
     cpu->cpsr = e->jit->Cpsr();
     cpu->fpscr = e->jit->Fpscr();
+    {
+        auto &X = e->jit->ExtRegs();
+        for (int i = 0; i < 16; i++) cpu->d[i] = (std::uint64_t)X[2 * i] | ((std::uint64_t)X[2 * i + 1] << 32);
+    }
     e->cpu = nullptr;
     return true;
 }
