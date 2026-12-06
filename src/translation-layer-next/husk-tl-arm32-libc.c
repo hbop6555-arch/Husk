@@ -41,6 +41,8 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
 #include <zlib.h>
 
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -2076,6 +2078,227 @@ uint32_t a32x_data(const char *name)
     return va;
 }
 
+/* ------------------------------------------------------------------ more of bionic: what Score! and Football Heroes asked for */
+
+/* The CPU's features, as Linux tells a 32-bit process. OpenSSL reads them before probing (a probe of an instruction
+ * that is not there needs a SIGILL handler, which guest code cannot have here). No ARMv8 crypto in HWCAP2. */
+static void x_getauxval(a32dyn_cpu *c, void *d)
+{
+    switch (c->r[0]) {
+    case 16:   /* AT_HWCAP: SWP HALF THUMB FAST_MULT VFP EDSP NEON VFPv3 TLS VFPD32 */
+        c->r[0] = 1u | 2u | 4u | 16u | 64u | 128u | 4096u | 8192u | 32768u | (1u << 19); break;
+    case 6: c->r[0] = 4096; break;    /* AT_PAGESZ */
+    case 26: c->r[0] = 0; break;      /* AT_HWCAP2 */
+    default: c->r[0] = 0; break;
+    }
+}
+static void x_bsd_signal(a32dyn_cpu *c, void *d) { c->r[0] = 0; }   /* SIG_DFL was there before */
+static void x_sigprocmask(a32dyn_cpu *c, void *d) { if (c->r[2]) st32(c->r[2], 0); c->r[0] = 0; }
+F1(rintf, rintf) D1(rint, rint)
+static void x_isfinite(a32dyn_cpu *c, void *d) { c->r[0] = isfinite(D(c->r[0], c->r[1])) ? 1 : 0; }
+static void x_memmem(a32dyn_cpu *c, void *d)
+{
+    const uint8_t *h = H(c->r[0]), *n = H(c->r[2]);
+    c->r[0] = h && (n || !c->r[3]) ? VA(memmem(h, c->r[1], n, c->r[3])) : 0;
+}
+static void x_gethostname(a32dyn_cpu *c, void *d)
+{
+    char *p = (char *)H(c->r[0]);
+    if (p && c->r[1]) snprintf(p, c->r[1], "%s", "localhost");
+    c->r[0] = 0;
+}
+static void x_chmod(a32dyn_cpu *c, void *d) { char b[1100]; const char *p = gpath(c->r[0], b, sizeof(b)); c->r[0] = p ? ret_errno(chmod(p, (mode_t)(c->r[1] & 07777))) : (uint32_t)-1; }
+static void x_fchmod(a32dyn_cpu *c, void *d) { c->r[0] = ret_errno(fchmod((int)c->r[0], (mode_t)(c->r[1] & 07777))); }
+static void x_ftruncate(a32dyn_cpu *c, void *d) { c->r[0] = ret_errno(ftruncate((int)c->r[0], (off_t)(int32_t)c->r[1])); }
+static void x_utimes(a32dyn_cpu *c, void *d)
+{
+    char b[1100];
+    const char *p = gpath(c->r[0], b, sizeof(b));
+    struct timeval tv[2];
+    if (c->r[1]) for (int i = 0; i < 2; i++) { tv[i].tv_sec = (int32_t)ld32(c->r[1] + 8u * (uint32_t)i); tv[i].tv_usec = (int32_t)ld32(c->r[1] + 8u * (uint32_t)i + 4); }
+    c->r[0] = p ? ret_errno(utimes(p, c->r[1] ? tv : NULL)) : (uint32_t)-1;
+}
+/* mremap(old, old_size, new_size, flags): guest memory, so a bigger block and a copy */
+static void x_mremap(a32dyn_cpu *c, void *d)
+{
+    uint32_t old = c->r[0], os = c->r[1], ns = c->r[2];
+    if (ns <= os) { c->r[0] = old; return; }
+    if (!(c->r[3] & 1)) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }   /* MREMAP_MAYMOVE not given */
+    uint32_t p = aligned_alloc32(4096, (ns + 4095u) & ~4095u);
+    if (!p) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }
+    memset(H(p), 0, ns);
+    if (H(old)) memcpy(H(p), H(old), os);
+    c->r[0] = p;
+}
+static void x_fgetpos(a32dyn_cpu *c, void *d)
+{
+    FILE *f = host_file(c->r[0]);
+    long pos = f ? ftell(f) : -1;
+    if (pos < 0) { set_errno(f ? errno : EBADF); c->r[0] = (uint32_t)-1; return; }
+    st32(c->r[1], (uint32_t)pos);
+    c->r[0] = 0;
+}
+static void x_fsetpos(a32dyn_cpu *c, void *d)
+{
+    FILE *f = host_file(c->r[0]);
+    c->r[0] = f ? ret_errno(fseek(f, (long)(int32_t)ld32(c->r[1]), SEEK_SET)) : (uint32_t)-1;
+}
+static void x_setlocale(a32dyn_cpu *c, void *d) { c->r[0] = gconst("C"); }
+static void x_perror(a32dyn_cpu *c, void *d) { guest_log("perror", S(c->r[0]) ? S(c->r[0]) : ""); }
+static void x_syslog(a32dyn_cpu *c, void *d)
+{
+    a32x_args a; a32x_args_regs(&a, c, 2);
+    sbuf s = { 0 };
+    a32_format(&s, S(c->r[1]), &a);
+    guest_log("syslog", s.b);
+    free(s.b);
+}
+static void x_null(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
+/* getpwuid: the app's own user, one fixed entry (bionic: name, passwd, uid, gid, dir, shell) */
+static void x_getpwuid(a32dyn_cpu *c, void *d)
+{
+    static uint32_t pw;
+    if (!pw && (pw = data_block(24))) {
+        st32(pw, gconst("app")); st32(pw + 4, gconst("")); st32(pw + 8, 10100); st32(pw + 12, 10100);
+        st32(pw + 16, gconst("/data/data/app")); st32(pw + 20, gconst("/system/bin/sh"));
+    }
+    c->r[0] = pw;
+}
+static void x_inet_ntop(a32dyn_cpu *c, void *d)
+{
+    int af = c->r[0] == 2 ? AF_INET : c->r[0] == 10 ? AF_INET6 : -1;
+    const void *src = H(c->r[1]);
+    char *dst = (char *)H(c->r[2]);
+    c->r[0] = af >= 0 && src && dst && inet_ntop(af, src, dst, (socklen_t)c->r[3]) ? c->r[2] : 0;
+    if (!c->r[0]) set_errno(af < 0 ? EAFNOSUPPORT : ENOSPC);
+}
+/* recvmsg(fd, msghdr, flags): bionic's 32-bit msghdr is name, namelen, iov, iovlen, control, controllen, flags */
+static void x_recvmsg(a32dyn_cpu *c, void *d)
+{
+    uint32_t m = c->r[1];
+    uint32_t iov = ld32(m + 8), n = ld32(m + 12);
+    if (n > 64) n = 64;
+    struct iovec hv[64];
+    for (uint32_t i = 0; i < n; i++) { hv[i].iov_base = H(ld32(iov + 8u * i)); hv[i].iov_len = ld32(iov + 8u * i + 4); }
+    struct sockaddr_storage ss; struct msghdr hm;
+    memset(&hm, 0, sizeof(hm));
+    hm.msg_iov = hv; hm.msg_iovlen = (int)n;
+    if (ld32(m)) { hm.msg_name = &ss; hm.msg_namelen = sizeof(ss); }
+    long r = recvmsg((int)c->r[0], &hm, msg_flags(c->r[2]));
+    if (r >= 0) {
+        if (ld32(m)) { uint32_t lenva = m + 4; guest_sockaddr((struct sockaddr *)&ss, ld32(m), lenva); }
+        st32(m + 20, 0);   /* no ancillary data */
+        st32(m + 24, 0);
+    }
+    c->r[0] = ret_errno(r);
+}
+/* sem_timedwait(sem, abstime): waits until the absolute CLOCK_REALTIME deadline (32-bit timespec) */
+static void x_sem_timedwait(a32dyn_cpu *c, void *d)
+{
+    hsem *s = make(c->r[0], new_sem);
+    if (!s) { c->r[0] = 0; return; }
+    struct timespec ts = { (time_t)(int32_t)ld32(c->r[1]), (long)(int32_t)ld32(c->r[1] + 4) };
+    int rc = 0;
+    pthread_mutex_lock(&s->m);
+    while (!s->count && rc != ETIMEDOUT) rc = pthread_cond_timedwait(&s->cv, &s->m, &ts);
+    bool got = s->count > 0;
+    if (got) s->count--;
+    pthread_mutex_unlock(&s->m);
+    if (!got) { st32(errno_va(), 110); c->r[0] = (uint32_t)-1; return; }   /* Linux ETIMEDOUT */
+    c->r[0] = 0;
+}
+/* getaddrinfo, IPv4 answers in bionic's 32-bit addrinfo (flags family socktype protocol addrlen canonname addr next) */
+static void x_getaddrinfo(a32dyn_cpu *c, void *d)
+{
+    const char *node = S(c->r[0]), *serv = S(c->r[1]);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    if (c->r[2]) {
+        uint32_t h = c->r[2];
+        hints.ai_flags = (int)(ld32(h) & 0x7);   /* AI_PASSIVE AI_CANONNAME AI_NUMERICHOST: the same bits */
+        if (ld32(h + 4) == 10) { c->r[0] = (uint32_t)-6; return; }   /* IPv6 only: EAI_FAMILY */
+        hints.ai_socktype = (int)ld32(h + 8);
+        hints.ai_protocol = (int)ld32(h + 12);
+    }
+    int rc = getaddrinfo(node, serv, &hints, &res);
+    if (rc || !res) { c->r[0] = (uint32_t)(rc == EAI_NONAME || !res ? -2 : rc == EAI_AGAIN ? -3 : -4); if (res) freeaddrinfo(res); return; }
+    uint32_t first = 0, prev = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family != AF_INET) continue;
+        uint32_t g = a32x_malloc(32 + 16);
+        if (!g) break;
+        memset(H(g), 0, 48);
+        const struct sockaddr_in *in = (const struct sockaddr_in *)a->ai_addr;
+        uint32_t sa = g + 32;
+        st16(sa, 2); memcpy(H(sa + 2), &in->sin_port, 2); memcpy(H(sa + 4), &in->sin_addr, 4);
+        st32(g, (uint32_t)a->ai_flags); st32(g + 4, 2); st32(g + 8, (uint32_t)a->ai_socktype); st32(g + 12, (uint32_t)a->ai_protocol);
+        st32(g + 16, 16); st32(g + 20, a->ai_canonname ? gstrdup(a->ai_canonname) : 0); st32(g + 24, sa);
+        if (prev) st32(prev + 28, g); else first = g;
+        prev = g;
+    }
+    freeaddrinfo(res);
+    if (!first) { c->r[0] = (uint32_t)-2; return; }
+    st32(c->r[3], first);
+    c->r[0] = 0;
+}
+static void x_freeaddrinfo(a32dyn_cpu *c, void *d)
+{
+    for (uint32_t g = c->r[0], n; g; g = n) { n = ld32(g + 28); if (ld32(g + 20)) a32x_free(ld32(g + 20)); a32x_free(g); }
+}
+/* wide characters: bionic's wchar_t is 32 bits, as on iOS, so the host's functions work on guest memory in place */
+static void x_wcslen(a32dyn_cpu *c, void *d) { const wchar_t *s = (const wchar_t *)(void *)H(c->r[0]); c->r[0] = s ? (uint32_t)wcslen(s) : 0; }
+static void x_wcscmp(a32dyn_cpu *c, void *d)
+{
+    const wchar_t *a = (const wchar_t *)(void *)H(c->r[0]), *b = (const wchar_t *)(void *)H(c->r[1]);
+    c->r[0] = a && b ? (uint32_t)wcscmp(a, b) : 0;
+}
+static void x_wcsncpy(a32dyn_cpu *c, void *d)
+{
+    wchar_t *a = (wchar_t *)(void *)H(c->r[0]); const wchar_t *b = (const wchar_t *)(void *)H(c->r[1]);
+    if (a && b) wcsncpy(a, b, c->r[2]);
+}
+static void x_wmemcpy(a32dyn_cpu *c, void *d) { uint8_t *a = H(c->r[0]), *b = H(c->r[1]); if (a && b) memcpy(a, b, (size_t)c->r[2] * 4); }
+static void x_wmemmove(a32dyn_cpu *c, void *d) { uint8_t *a = H(c->r[0]), *b = H(c->r[1]); if (a && b) memmove(a, b, (size_t)c->r[2] * 4); }
+static void x_wmemset(a32dyn_cpu *c, void *d) { wchar_t *a = (wchar_t *)(void *)H(c->r[0]); if (a) wmemset(a, (wchar_t)c->r[1], c->r[2]); }
+#define WC(nm) static void x_##nm(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)nm((wint_t)c->r[0]); }
+WC(iswalpha) WC(iswcntrl) WC(iswdigit) WC(iswprint) WC(iswpunct) WC(iswspace) WC(iswxdigit) WC(iswupper) WC(iswlower)
+WC(towlower) WC(towupper)
+#undef WC
+
+/* glMapBufferOES / glUnmapBufferOES: the driver's mapping is host memory the guest cannot address, so the game writes into
+ * a guest block, which glUnmapBufferOES hands to glBufferSubData. Write access only, as GLES 1/2 offer. */
+static struct { uint32_t target, va, size; } g_maps[8];
+static pthread_mutex_t g_maps_lk = PTHREAD_MUTEX_INITIALIZER;
+static void x_glMapBufferOES(a32dyn_cpu *c, void *d)
+{
+    static void (*getp)(uint32_t, uint32_t, int32_t *);
+    if (!getp) getp = (void (*)(uint32_t, uint32_t, int32_t *))tl_egl_resolve("glGetBufferParameteriv");
+    int32_t size = 0;
+    if (getp) getp(c->r[0], 0x8764, &size);   /* GL_BUFFER_SIZE */
+    uint32_t p = size > 0 ? a32x_malloc((uint32_t)size) : 0;
+    if (p) {
+        pthread_mutex_lock(&g_maps_lk);
+        int i; for (i = 0; i < 8 && g_maps[i].va; i++) {}
+        if (i < 8) { g_maps[i].target = c->r[0]; g_maps[i].va = p; g_maps[i].size = (uint32_t)size; }
+        pthread_mutex_unlock(&g_maps_lk);
+        if (i >= 8) { a32x_free(p); p = 0; }
+    }
+    c->r[0] = p;
+}
+static void x_glUnmapBufferOES(a32dyn_cpu *c, void *d)
+{
+    static void (*sub)(uint32_t, intptr_t, intptr_t, const void *);
+    if (!sub) sub = (void (*)(uint32_t, intptr_t, intptr_t, const void *))tl_egl_resolve("glBufferSubData");
+    uint32_t va = 0, size = 0;
+    pthread_mutex_lock(&g_maps_lk);
+    for (int i = 0; i < 8; i++) if (g_maps[i].va && g_maps[i].target == c->r[0]) { va = g_maps[i].va; size = g_maps[i].size; g_maps[i].va = 0; break; }
+    pthread_mutex_unlock(&g_maps_lk);
+    if (va && sub) sub(c->r[0], 0, (intptr_t)size, H(va));
+    if (va) a32x_free(va);
+    c->r[0] = va ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ the table */
 
 typedef struct { const char *name; a32x_fn fn; } xent;
@@ -2164,6 +2387,20 @@ static const xent g_x[] = {
     { "gzopen", x_gzopen }, { "gzread", x_gzread }, { "gzwrite", x_gzwrite }, { "gzclose", x_gzclose },
     { "gzeof", x_gzeof }, { "gzseek", x_gzseek }, { "gztell", x_gztell }, { "gzgets", x_gzgets },
     { "slCreateEngine", x_slCreateEngine },
+    { "getauxval", x_getauxval }, { "bsd_signal", x_bsd_signal }, { "sigprocmask", x_sigprocmask }, { "rintf", x_rintf },
+    { "rint", x_rint }, { "__isfinite", x_isfinite }, { "memmem", x_memmem }, { "gethostname", x_gethostname },
+    { "chmod", x_chmod }, { "fchmod", x_fchmod }, { "fchown", x_ok }, { "ftruncate", x_ftruncate }, { "utimes", x_utimes },
+    { "mremap", x_mremap }, { "mlock", x_ok }, { "munlock", x_ok }, { "fgetpos", x_fgetpos }, { "fsetpos", x_fsetpos },
+    { "setlocale", x_setlocale }, { "perror", x_perror }, { "openlog", x_ok }, { "closelog", x_ok }, { "syslog", x_syslog },
+    { "getservbyname", x_null }, { "getpwuid", x_getpwuid }, { "inet_ntop", x_inet_ntop }, { "recvmsg", x_recvmsg },
+    { "if_nametoindex", x_null }, { "sched_get_priority_max", x_null }, { "sched_get_priority_min", x_null },
+    { "getgid", x_getuid }, { "getegid", x_getuid }, { "sem_timedwait", x_sem_timedwait },
+    { "getaddrinfo", x_getaddrinfo }, { "freeaddrinfo", x_freeaddrinfo },
+    { "wcslen", x_wcslen }, { "wcscmp", x_wcscmp }, { "wcsncpy", x_wcsncpy }, { "wmemcpy", x_wmemcpy },
+    { "wmemmove", x_wmemmove }, { "wmemset", x_wmemset }, { "iswalpha", x_iswalpha }, { "iswcntrl", x_iswcntrl },
+    { "iswdigit", x_iswdigit }, { "iswprint", x_iswprint }, { "iswpunct", x_iswpunct }, { "iswspace", x_iswspace },
+    { "iswxdigit", x_iswxdigit }, { "iswupper", x_iswupper }, { "iswlower", x_iswlower }, { "towlower", x_towlower },
+    { "towupper", x_towupper }, { "glMapBufferOES", x_glMapBufferOES }, { "glUnmapBufferOES", x_glUnmapBufferOES },
     { "__husk_sl_ok", sl_ok }, { "__husk_sl_out0", sl_out0 }, { "__husk_sl_out00", sl_out00 },
     { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
     { "__husk_sl_set_play", sl_set_play }, { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_create", sl_create },
@@ -2175,6 +2412,8 @@ a32x_fn a32x_find(const char *name, void **data)
     if (data) *data = NULL;
     if (!name) return NULL;
     if (!strcmp(name, "glBindBuffer")) { if (data) *data = &g_bindbuf; return gl_bind_buffer; }
+    if (!strcmp(name, "glMapBufferOES")) return x_glMapBufferOES;
+    if (!strcmp(name, "glUnmapBufferOES")) return x_glUnmapBufferOES;
     if (!strcmp(name, "glShaderSource")) { if (data) *data = &g_shadersrc; return gl_shader_source; }
     if (!strncmp(name, "gl", 2)) {
         bool at_view = !strcmp(name, "glViewport") || !strcmp(name, "glScissor");
