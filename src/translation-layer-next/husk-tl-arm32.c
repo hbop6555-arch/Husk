@@ -681,7 +681,7 @@ static uint32_t wrap_egl(const char *name, uint32_t r0, uint32_t r1, uint32_t r2
     if (!strcmp(name, "eglCreatePbufferSurface"))
         return tl_a32_intern_host(((void *(*)(void *, void *, const int *))fn)(EH(r0), EH(r1), (const int *)host(r2)));
     if (!strcmp(name, "eglMakeCurrent"))
-        return (uint32_t)((int (*)(void *, void *, void *, void *))fn)(EH(r0), EH(r1), EH(r2), EH(s0));
+        return (uint32_t)((int (*)(void *, void *, void *, void *))fn)(EH(r0), EH(r1), EH(r2), EH(r3));   /* four arguments: the context is r3 */
     if (!strcmp(name, "eglSwapBuffers") || !strcmp(name, "eglDestroySurface") || !strcmp(name, "eglDestroyContext"))
         return (uint32_t)((int (*)(void *, void *))fn)(EH(r0), EH(r1));
     if (!strcmp(name, "eglGetCurrentContext") || !strcmp(name, "eglGetCurrentDisplay"))
