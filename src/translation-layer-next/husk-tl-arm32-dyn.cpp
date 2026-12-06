@@ -66,6 +66,8 @@ extern "C" void husk_dynarmic_code_flush(const void *rx, std::size_t size)
 
 /* ------------------------------------------------------------------ state */
 
+extern "C" void tl_a32_fault_report(const char *what, const std::uint32_t *r);   /* husk-tl-arm32.c */
+
 namespace {
 
 constexpr std::size_t kMaxJits = 64;
@@ -166,6 +168,12 @@ struct Env final : A32::UserCallbacks {
     void ExceptionRaised(A32::VAddr pc, A32::Exception e) override
     {
         tl_log_line("a32dyn: guest exception %d at %#x (lr %#x)", (int)e, pc, jit->Regs()[14]);
+        {
+            std::uint32_t r[16];
+            for (int i = 0; i < 16; i++) r[i] = jit->Regs()[i];
+            r[15] = pc;
+            tl_a32_fault_report("guest fault", r);
+        }
         stop();
     }
 
