@@ -1265,8 +1265,10 @@ void tl_javaapp_stop(void)
     atomic_store(&A.frames, 0);
 }
 
+void tl_inq_touch(int phase, int id, float x, float y);   /* husk-tl-bionic-ndk.c */
 void tl_javaapp_touch(int phase, int id, float x, float y)
 {
+    if (phase >= 0 && phase <= 3) tl_inq_touch(phase, id, x, y);   /* a 32-bit NativeActivity's queue (husk-tl-arm32-na.c) */
     union { float f; int32_t i; } fx, fy; fx.f = x; fy.f = y;
     pthread_mutex_lock(&A.q_lock);
     if (A.qn + 4 <= 4096) { A.q[A.qn++] = phase; A.q[A.qn++] = id; A.q[A.qn++] = fx.i; A.q[A.qn++] = fy.i; }
