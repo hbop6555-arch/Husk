@@ -15,6 +15,7 @@
 #include "husk-tl-arm32-x.h"
 #include "husk-tl-arm32.h"
 #include "husk-tl-bionic.h"
+#include "husk-tl-ss2012-server.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1381,7 +1382,10 @@ static void x_system_property_get(a32dyn_cpu *c, void *d)
 static void x_sysconf(a32dyn_cpu *c, void *d)
 {
     switch (c->r[0]) {
-    case 0x27: c->r[0] = 4096; break;                 /* _SC_PAGESIZE */
+    case 0x27: case 0x28: c->r[0] = 4096; break;      /* _SC_PAGESIZE, _SC_PAGE_SIZE (Score! maps its data with the latter) */
+    case 0x62: c->r[0] = (2048u << 20) / 4096; break;  /* _SC_PHYS_PAGES: 2 GiB */
+    case 0x63: c->r[0] = (1024u << 20) / 4096; break;  /* _SC_AVPHYS_PAGES */
+    case 5: c->r[0] = 1024; break;                    /* _SC_OPEN_MAX */
     case 0x60: case 0x61: c->r[0] = 4; break;         /* _SC_NPROCESSORS_CONF, _ONLN */
     case 6: c->r[0] = 100; break;                     /* _SC_CLK_TCK */
     default: c->r[0] = (uint32_t)-1; break;
@@ -1471,6 +1475,23 @@ static void x_connect(a32dyn_cpu *c, void *d)
 {
     struct sockaddr_storage ss; socklen_t sl = 0;
     if (host_sockaddr(c->r[1], c->r[2], &ss, &sl)) { st32(errno_va(), 97); c->r[0] = (uint32_t)-1; return; }
+    /* Soccer Superstars 2012's server (port 16011) is answered inside Husk (husk-tl-ss2012-server.c): the guest's socket becomes
+     * one end of a socketpair the built-in server holds the other end of, so the game needs no PC, hotspot or network */
+    if (ss.ss_family == AF_INET && ntohs(((struct sockaddr_in *)&ss)->sin_port) == HUSK_SS2012_PORT) {
+        int fd = husk_ss2012_connect(((struct sockaddr_in *)&ss)->sin_addr.s_addr, HUSK_SS2012_PORT);
+        if (fd >= 0) {
+            int gfd = (int)c->r[0], fl = fcntl(gfd, F_GETFL);
+            if (dup2(fd, gfd) >= 0) {
+                close(fd);
+                if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(gfd, F_SETFL, fcntl(gfd, F_GETFL) | O_NONBLOCK);
+                static atomic_int said;
+                if (!atomic_exchange(&said, 1)) tl_log_line("a32: the game's server (port %d) is answered by Husk's built-in one", HUSK_SS2012_PORT);
+                c->r[0] = 0;
+                return;
+            }
+            close(fd);
+        }
+    }
     c->r[0] = ret_errno(connect((int)c->r[0], (struct sockaddr *)&ss, sl));
 }
 static void x_bind(a32dyn_cpu *c, void *d)
