@@ -44,6 +44,9 @@ jobs:
         run: |
           mkdir -p build
           set -o pipefail
+          # Xcode 26.6 (iOS 26.5 SDK) rejects ProfileView's iOS 16 SwiftUI at a 15.5 target; the phone is iOS 27
+          sed -i '' 's/iOS: "15.5"/iOS: "16.0"/' src/app/project.yml
+          grep -n 'iOS: "16.0"' src/app/project.yml
           ./scripts/ci_build.sh build/Husk.ipa 2>&1 | tee build/ci.log
       - name: Save built dependencies
         if: always()
