@@ -38,6 +38,7 @@ uint64_t a32x_arg64(a32x_args *a);          /* a long long or a double: 8-aligne
 /* From husk-tl-arm32.c */
 uint32_t tl_a32_lookup(const char *name);   /* an export of a mapped library, or 0 */
 uint32_t tl_a32_sentinel(void);              /* the address a guest call returns to when it is done */
+uint32_t tl_a32_import(const char *name);    /* the guest address that calls the import called name (an svc slot) */
 int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
 
 #ifdef __cplusplus
