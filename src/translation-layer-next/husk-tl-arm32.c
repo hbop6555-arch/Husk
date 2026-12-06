@@ -1653,8 +1653,56 @@ static void trail_signal(int sig, siginfo_t *si, void *uc)
     trail_dump(sig);
     trail_chain(sig == SIGABRT ? &Gold_abrt : &Gold_segv, sig, si, uc);
 }
+/* A game that stops drawing without crashing (Score!: a black screen after 14 frames) says nothing. Every 5 s this
+ * looks at the frame count; after 20 s without a new frame it writes, once per stall, what each guest thread is
+ * doing: how many imports it made since the last look, whether it is blocked inside one, and its last 8. */
+unsigned long tl_javaapp_frames(void);   /* husk-tl-dvm-android.c */
+static void stall_thread_dump(void)
+{
+    static unsigned seen[64];
+    tl_log_line("a32: no new frame for 20 s; what each guest thread is doing:");
+    for (int t = 0; t < nGtrails && t < 64; t++) {
+        a32_trail *T = Gtrails[t];
+        if (!T || !T->n) continue;
+        unsigned n = __atomic_load_n(&T->n, __ATOMIC_ACQUIRE), d = n - seen[t];
+        seen[t] = n;
+        tl_log_line("a32:  thread %d: %u imports in all, %u lately, %s", t, n, d,
+                    T->inside ? "blocked inside its last one:" : d ? "running:" : "in guest code, no imports lately; last ones:");
+        unsigned first = n > 8 ? n - 8 : 0;
+        for (unsigned i = first; i < n; i++) {
+            unsigned s = i % TRAIL;
+            int idx = T->idx[s];
+            char nm[112];
+            if (idx >= (int)JNI_SLOT) snprintf(nm, sizeof(nm), "JNI #%d", idx - (int)JNI_SLOT);
+            else if (idx >= (int)VM_SLOT) snprintf(nm, sizeof(nm), "JavaVM #%d", idx - (int)VM_SLOT);
+            else if (idx >= 0 && idx < Gnimp) snprintf(nm, sizeof(nm), "%s", Gimp_name[idx]);
+            else snprintf(nm, sizeof(nm), "import #%d", idx);
+            tl_log_line("a32:      %s(%#x, %#x, %#x, %#x) from %#x", nm, T->a[s][0], T->a[s][1], T->a[s][2], T->a[s][3], T->lr[s]);
+        }
+    }
+}
+static void *stall_watch(void *arg)
+{
+    (void)arg;
+    unsigned long last = ~0ul;
+    int still = 0, said = 0;
+    for (;;) {
+        sleep(5);
+        if (!Gused) { last = ~0ul; still = said = 0; continue; }
+        unsigned long f = tl_javaapp_frames();
+        if (f != last) { last = f; still = 0; said = 0; continue; }
+        if (++still >= 4 && !said) { said = 1; stall_thread_dump(); }
+    }
+    return NULL;
+}
 static void trail_install_once(void)
 {
+    {
+        pthread_t th;
+        pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &at, stall_watch, NULL) != 0) tl_log_line("a32: no stall watcher (pthread_create failed)");
+        pthread_attr_destroy(&at);
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = trail_signal;
