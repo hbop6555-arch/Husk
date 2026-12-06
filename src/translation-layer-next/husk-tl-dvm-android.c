@@ -1260,6 +1260,18 @@ void tl_javaapp_stop(void)
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
     jvalue r;
     if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
+    /* The resource tables are loaded once and kept in statics: the next app would look its ids up in this one's
+     * resources.arsc (Football Heroes after Score!: Resources$NotFoundException). They load again on first use. */
+    {
+        jvalue nul; memset(&nul, 0, sizeof(nul));
+        if (tl_dvm_defines_class("android/content/res/Resources")) {
+            tl_jni_set_static_field("android/content/res/Resources", "sApp", "Landroid/content/res/ResTable;", nul);
+            tl_jni_set_static_field("android/content/res/Resources", "sSystem", "Landroid/content/res/Resources;", nul);
+        }
+        if (tl_dvm_defines_class("husk/ContextImpl"))
+            tl_jni_set_static_field("husk/ContextImpl", "sResources", "Landroid/content/res/Resources;", nul);
+        if (tl_jni_pending()) tl_jni_clear();
+    }
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
