@@ -26,6 +26,7 @@
 #include "husk-tl-ld.h"
 #include "husk-tl-xmem.h"
 #include "husk-tl-arm32-dyn.h"
+#include "husk-tl-arm32-x.h"
 
 void *tl_nwindow_get(void);
 
@@ -66,15 +67,30 @@ static _Thread_local uint8_t ITn, ITcond, ITmask;
 static int Gnimp;
 static void *Gimp_fn[MAX_IMP];
 static char Gimp_name[MAX_IMP][96];
+/* kind 1: an a32x_fn from husk-tl-arm32-libc.c, called with the registers and Gimp_data */
+static uint8_t Gimp_kind[MAX_IMP];
+static void *Gimp_data[MAX_IMP];
 static bool Gused;
 static int nM;
-static void *Hptr[512];
+#define NHPTR 16384
+static void *Hptr[NHPTR];
 static int nHptr = 1;
 /* The guest heap, handle and host-pointer tables, shared by guest threads running at once. */
 static pthread_mutex_t Gtab_lk = PTHREAD_MUTEX_INITIALIZER;
 
-static jobj *Ghand[4096];
+/* JNI references the guest holds: a small number per Java object. Found by pointer through a hash; a global
+ * reference is pinned, a deleted local one is reused, and when all are taken the oldest unpinned one goes. */
+#define NHAND 65536
+#define HMAP  131072
+#define HTOMB ((jobj *)(uintptr_t)1)
+static jobj *Ghand[NHAND];
+static uint8_t Gpin[NHAND];
 static int Gnhand = 1;
+static uint32_t Gfree_h[NHAND];
+static int nGfree;
+static jobj *Hkey[HMAP];
+static uint32_t Hval[HMAP];
+static _Thread_local uint32_t Glast_r1;   /* r1 after a32_call_inner: the high word of a long or double */
 
 static uint8_t *host(uint32_t va)
 {
@@ -92,22 +108,93 @@ static uint32_t halloc(uint32_t n)
     return p;
 }
 
+static uint32_t hslot(const jobj *o)
+{
+    uint64_t x = (uint64_t)(uintptr_t)o;
+    x ^= x >> 17;
+    x *= 0x9E3779B97F4A7C15ull;
+    return (uint32_t)(x >> 40) & (HMAP - 1);
+}
+static uint32_t hmap_get(const jobj *o)
+{
+    for (uint32_t i = hslot(o), n = 0; n < HMAP; i = (i + 1) & (HMAP - 1), n++) {
+        if (!Hkey[i]) return 0;
+        if (Hkey[i] == o) return Hval[i];
+    }
+    return 0;
+}
+static void hmap_put(jobj *o, uint32_t v)
+{
+    uint32_t tomb = UINT32_MAX;
+    for (uint32_t i = hslot(o), n = 0; n < HMAP; i = (i + 1) & (HMAP - 1), n++) {
+        if (Hkey[i] == o) { Hval[i] = v; return; }
+        if (Hkey[i] == HTOMB && tomb == UINT32_MAX) tomb = i;
+        if (!Hkey[i]) {
+            uint32_t j = tomb != UINT32_MAX ? tomb : i;
+            Hkey[j] = o; Hval[j] = v;
+            return;
+        }
+    }
+    if (tomb != UINT32_MAX) { Hkey[tomb] = o; Hval[tomb] = v; }
+}
+static void hmap_del(const jobj *o)
+{
+    for (uint32_t i = hslot(o), n = 0; n < HMAP; i = (i + 1) & (HMAP - 1), n++) {
+        if (!Hkey[i]) return;
+        if (Hkey[i] == o) { Hkey[i] = HTOMB; Hval[i] = 0; return; }
+    }
+}
+static void drop_h_locked(uint32_t i)
+{
+    jobj *o = Ghand[i];
+    if (!o) return;
+    hmap_del(o);
+    Ghand[i] = NULL;
+    Gpin[i] = 0;
+    tl_jni_unref(o);
+}
 static uint32_t to_h(jobj *o)
 {
     if (!o) return 0;
     pthread_mutex_lock(&Gtab_lk);
-    int i;
-    for (i = 1; i < Gnhand; i++) if (Ghand[i] == o) break;
-    if (i >= Gnhand) {
-        if (Gnhand >= 4096) Gnhand = 1;
-        i = Gnhand++;
+    uint32_t i = hmap_get(o);
+    if (!i) {
+        if (nGfree) i = Gfree_h[--nGfree];
+        else if (Gnhand < NHAND) i = (uint32_t)Gnhand++;
+        else {
+            static uint32_t hand = 1;
+            for (int n = 0; n < NHAND; n++) {
+                hand = hand % (NHAND - 1) + 1;
+                if (!Gpin[hand]) break;
+            }
+            i = hand;
+            drop_h_locked(i);
+        }
         Ghand[i] = o;
         o->refs++;
+        hmap_put(o, i);
     }
     pthread_mutex_unlock(&Gtab_lk);
-    return (uint32_t)i;
+    return i;
 }
-static jobj *from_h(uint32_t h) { return h && h < 4096 ? Ghand[h] : NULL; }
+static jobj *from_h(uint32_t h) { return h && h < NHAND ? Ghand[h] : NULL; }
+static void pin_h(uint32_t h, bool pin)
+{
+    if (!h || h >= NHAND) return;
+    pthread_mutex_lock(&Gtab_lk);
+    if (Ghand[h]) Gpin[h] = pin ? 1 : 0;
+    pthread_mutex_unlock(&Gtab_lk);
+}
+static void free_h(uint32_t h)
+{
+    if (!h || h >= NHAND) return;
+    pthread_mutex_lock(&Gtab_lk);
+    if (Ghand[h] && !Gpin[h]) {
+        drop_h_locked(h);
+        if (nGfree < NHAND) Gfree_h[nGfree++] = h;
+    }
+    pthread_mutex_unlock(&Gtab_lk);
+}
 
 void *tl_a32_sym_tag(uint32_t va) { return va ? (void *)(uintptr_t)(A32_TAG | va) : NULL; }
 bool tl_a32_is_fn(const void *p) { return p && ((uintptr_t)p >> 32) == 0xA3200000u; }
@@ -122,13 +209,13 @@ uint32_t tl_a32_intern_host(void *p)
     int i;
     for (i = 1; i < nHptr; i++) if (Hptr[i] == p) break;
     if (i >= nHptr) {
-        if (nHptr >= 512) i = 0;
+        if (nHptr >= NHPTR) i = 0;
         else { i = nHptr++; Hptr[i] = p; }
     }
     pthread_mutex_unlock(&Gtab_lk);
     return (uint32_t)i;
 }
-void *tl_a32_hostptr(uint32_t h) { return h && h < 512 ? Hptr[h] : NULL; }
+void *tl_a32_hostptr(uint32_t h) { return h && h < NHPTR ? Hptr[h] : NULL; }
 uint32_t tl_a32_env_va(void) { return JNI_ENV; }
 uint32_t tl_a32_vm_va(void) { return JNI_VM; }
 uint32_t tl_a32_ref(jobj *o) { return to_h(o); }
@@ -138,9 +225,13 @@ void tl_a32_reset(void)
     Gheap = GHEAP;
     Gused = false;
     Gnhand = 1;
+    nGfree = 0;
     nM = 0;
     nHptr = 1;
     memset(Ghand, 0, sizeof(Ghand));
+    memset(Gpin, 0, sizeof(Gpin));
+    memset(Hkey, 0, sizeof(Hkey));
+    memset(Hval, 0, sizeof(Hval));
     memset(Hptr, 0, sizeof(Hptr));
     memset(&CPU, 0, sizeof(CPU));
     Gunk = 0; ITn = 0;
@@ -157,6 +248,9 @@ bool tl_a32_is_elf(const uint8_t *f, size_t n)
 static uint32_t imp_va(int i) { return IMP_BASE + (uint32_t)i * IMP_SLOT; }
 
 static uint32_t load32(uint32_t a);
+static void store32(uint32_t a, uint32_t v);
+static void store16(uint32_t a, uint32_t v);
+static void store8(uint32_t a, uint32_t v);
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
 static bool dyn_svc(uint32_t swi);
 static uint32_t thread_stack(void);
@@ -169,6 +263,8 @@ static int intern_imp(const char *name, void *fn, int kind)
     int i = Gnimp++;
     snprintf(Gimp_name[i], sizeof(Gimp_name[0]), "%s", name);
     Gimp_fn[i] = fn;
+    Gimp_kind[i] = (uint8_t)kind;
+    Gimp_data[i] = NULL;
     return i;
 }
 
@@ -600,6 +696,20 @@ static void seed_imports(void)
 
 static void *resolve_imp(const char *name)
 {
+    /* data the guest reads in place (__sF, ctype tables, the stack guard): guest memory, not a slot */
+    uint32_t dva = a32x_data(name);
+    if (dva) return (void *)(uintptr_t)dva;
+    /* husk-tl-arm32-libc.c's version, ahead of the few seeded here */
+    void *xd = NULL;
+    a32x_fn xf = a32x_find(name, &xd);
+    if (xf) {
+        int i = intern_imp(name, (void *)(uintptr_t)xf, 1);
+        if (i < 0) return NULL;
+        Gimp_fn[i] = (void *)(uintptr_t)xf;
+        Gimp_kind[i] = 1;
+        Gimp_data[i] = xd;
+        return (void *)(uintptr_t)imp_va(i);
+    }
     for (int i = 0; i < Gnimp; i++) if (!strcmp(Gimp_name[i], name)) return (void *)(uintptr_t)imp_va(i);
     void *fn = (void *)(uintptr_t)wrap_ok;
     if (!strncmp(name, "AAsset", 6) && strstr(name, "open")) fn = (void *)(uintptr_t)wrap_asset_open;
@@ -651,33 +761,238 @@ static tl_jfield *from_fid(uint32_t h) { return h && h < 1024 ? Gfids[h] : NULL;
 static uint32_t pack_ret(tl_jmeth *m, jvalue r)
 {
     if (!m) return 0;
-    if (m->retk == 'L' || m->retk == '[') return to_h(r.l);
-    if (m->retk == 'J' || m->retk == 'D') { CPU.r[1] = (uint32_t)(r.j >> 32); return (uint32_t)r.j; }
-    if (m->retk == 'Z') return r.z;
-    if (m->retk == 'V') return 0;
-    return (uint32_t)r.i;
-}
-static uint32_t jni_invoke(int kind, uint32_t *a)
-{
-    /* kind 0 instance, 2 static. a[1]=obj/class, a[2]=mid, a[3...] args */
-    tl_jmeth *m = from_mid(a[2]);
-    if (!m) return 0;
-    jobj *self = kind == 2 ? NULL : from_h(a[1]);
-    jvalue args[16]; memset(args, 0, sizeof(args));
-    int ng = 3;
-    for (int i = 0; i < m->nargs && i < 16; i++) {
-        char k = m->argk[i];
-        if (k == 'J' || k == 'D') {
-            args[i].j = ((uint64_t)a[ng + 1] << 32) | a[ng]; ng += 2;
-        } else if (k == 'L' || k == '[') args[i].l = from_h(a[ng++]);
-        else args[i].i = (int32_t)a[ng++];
+    switch (m->retk) {
+    case 'L': case '[': return to_h(r.l);
+    case 'J': case 'D': CPU.r[1] = (uint32_t)((uint64_t)r.j >> 32); return (uint32_t)r.j;
+    case 'Z': return r.z;
+    case 'B': return (uint32_t)(int32_t)r.b;
+    case 'C': return r.c;
+    case 'S': return (uint32_t)(int32_t)r.s;
+    case 'V': return 0;
+    default: return (uint32_t)r.i;   /* I, and F as its bits */
     }
-    return pack_ret(m, tl_jni_invoke(self, m, false, args));
+}
+
+/* The arguments of a Call*Method: form 0 the variadic ones (from first_reg on, then the stack), form 1 a va_list
+ * at list, form 2 a jvalue array at list. In the first two a float arrives promoted to a double. */
+static void jni_args(tl_jmeth *m, int form, int first_reg, uint32_t list, jvalue *args)
+{
+    a32x_args ar;
+    if (form == 0) a32x_args_regs(&ar, &CPU, first_reg);
+    else a32x_args_va(&ar, list);
+    for (int i = 0; i < m->nargs && i < 40; i++) {
+        char k = m->argk[i];
+        if (form == 2) {
+            uint32_t lo = load32(list + 8u * (uint32_t)i), hi = load32(list + 8u * (uint32_t)i + 4);
+            switch (k) {
+            case 'L': case '[': args[i].l = from_h(lo); break;
+            case 'J': case 'D': args[i].j = (int64_t)(((uint64_t)hi << 32) | lo); break;
+            case 'Z': args[i].z = (uint8_t)lo; break;
+            case 'B': args[i].b = (int8_t)lo; break;
+            case 'C': args[i].c = (uint16_t)lo; break;
+            case 'S': args[i].s = (int16_t)lo; break;
+            default: args[i].i = (int32_t)lo; break;
+            }
+            continue;
+        }
+        switch (k) {
+        case 'J': args[i].j = (int64_t)a32x_arg64(&ar); break;
+        case 'D': { uint64_t b = a32x_arg64(&ar); memcpy(&args[i].d, &b, 8); break; }
+        case 'F': { uint64_t b = a32x_arg64(&ar); double dv; memcpy(&dv, &b, 8); args[i].f = (float)dv; break; }
+        case 'L': case '[': args[i].l = from_h(a32x_arg32(&ar)); break;
+        case 'Z': args[i].z = (uint8_t)a32x_arg32(&ar); break;
+        case 'B': args[i].b = (int8_t)a32x_arg32(&ar); break;
+        case 'C': args[i].c = (uint16_t)a32x_arg32(&ar); break;
+        case 'S': args[i].s = (int16_t)a32x_arg32(&ar); break;
+        default: args[i].i = (int32_t)a32x_arg32(&ar); break;
+        }
+    }
+}
+
+/* Call<Type>Method{,V,A}: kind 0 virtual (obj, mid, ...), 1 nonvirtual (obj, clazz, mid, ...), 2 static (clazz, mid, ...) */
+static uint32_t jni_call_method(int kind, int form)
+{
+    uint32_t mid = kind == 1 ? CPU.r[3] : CPU.r[2];
+    tl_jmeth *m = from_mid(mid);
+    if (!m) return 0;
+    jobj *self = kind == 2 ? NULL : from_h(CPU.r[1]);
+    jvalue args[40];
+    memset(args, 0, sizeof(args));
+    uint32_t list = kind == 1 ? load32(CPU.r[R_SP]) : CPU.r[3];
+    jni_args(m, form, kind == 1 ? 4 : 3, list, args);
+    return pack_ret(m, tl_jni_invoke(self, m, kind == 1, args));
+}
+
+static uint32_t jni_new_object(int form)
+{
+    jobj *c = from_h(CPU.r[1]);
+    tl_jmeth *m = from_mid(CPU.r[2]);
+    if (!c || c->kind != TL_K_CLASS) return 0;
+    jobj *o = tl_jni_new_object(c->klass.jc);
+    if (o && m) {
+        jvalue args[40];
+        memset(args, 0, sizeof(args));
+        jni_args(m, form, 3, CPU.r[3], args);
+        tl_jni_invoke(o, m, true, args);
+    }
+    return to_h(o);
+}
+
+static uint32_t jni_get_field(bool is_static)
+{
+    tl_jfield *f = from_fid(CPU.r[2]);
+    jobj *o = from_h(CPU.r[1]);
+    jvalue *s = o && f ? tl_jni_field_slot(o, f) : NULL;
+    if (!s) return 0;
+    (void)is_static;
+    switch (f->sig ? f->sig[0] : 'I') {
+    case 'L': case '[': return to_h(s->l);
+    case 'Z': return s->z;
+    case 'B': return (uint32_t)(int32_t)s->b;
+    case 'C': return s->c;
+    case 'S': return (uint32_t)(int32_t)s->s;
+    case 'J': case 'D': CPU.r[1] = (uint32_t)((uint64_t)s->j >> 32); return (uint32_t)s->j;
+    default: return (uint32_t)s->i;
+    }
+}
+
+static uint32_t jni_set_field(bool is_static)
+{
+    tl_jfield *f = from_fid(CPU.r[2]);
+    jobj *o = from_h(CPU.r[1]);
+    jvalue *s = o && f ? tl_jni_field_slot(o, f) : NULL;
+    if (!s) return 0;
+    (void)is_static;
+    a32x_args ar;
+    a32x_args_regs(&ar, &CPU, 3);
+    switch (f->sig ? f->sig[0] : 'I') {
+    case 'L': case '[': s->l = from_h(a32x_arg32(&ar)); break;
+    case 'J': s->j = (int64_t)a32x_arg64(&ar); break;
+    case 'D': { uint64_t b = a32x_arg64(&ar); memcpy(&s->d, &b, 8); break; }
+    case 'Z': s->j = 0; s->z = (uint8_t)a32x_arg32(&ar); break;
+    case 'B': s->j = 0; s->b = (int8_t)a32x_arg32(&ar); break;
+    case 'C': s->j = 0; s->c = (uint16_t)a32x_arg32(&ar); break;
+    case 'S': s->j = 0; s->s = (int16_t)a32x_arg32(&ar); break;
+    default: s->j = 0; s->i = (int32_t)a32x_arg32(&ar); break;   /* I, and F as its bits */
+    }
+    return 0;
+}
+
+static jobj *prim_array(uint32_t h)
+{
+    jobj *o = from_h(h);
+    return o && o->kind == TL_K_PRIM_ARRAY ? o : NULL;
+}
+
+/* Get<Type>ArrayElements / GetPrimitiveArrayCritical: a copy in guest memory, written back on release */
+static uint32_t jni_get_elements(uint32_t arr, uint32_t is_copy)
+{
+    jobj *o = prim_array(arr);
+    if (!o) return 0;
+    uint32_t n = o->arr.len * o->arr.esz;
+    uint32_t p = a32x_malloc(n ? n : 1);
+    if (!p) return 0;
+    if (n && o->arr.data) memcpy(host(p), o->arr.data, n);
+    if (is_copy) store8(is_copy, 1);
+    return p;
+}
+static uint32_t jni_release_elements(uint32_t arr, uint32_t p, uint32_t mode)
+{
+    jobj *o = prim_array(arr);
+    if (o && p && mode != 2 && o->arr.data) memcpy(o->arr.data, host(p), (size_t)o->arr.len * o->arr.esz);
+    if (mode != 1) a32x_free(p);
+    return 0;
+}
+/* Get/Set<Type>ArrayRegion(env, array, start, len, buf) */
+static uint32_t jni_array_region(bool set)
+{
+    jobj *o = prim_array(CPU.r[1]);
+    uint32_t start = CPU.r[2], len = CPU.r[3], buf = load32(CPU.r[R_SP]);
+    uint8_t *b = host(buf);
+    if (!o || !b || (uint64_t)start + len > o->arr.len) {
+        tl_jni_throw("java/lang/ArrayIndexOutOfBoundsException", "");
+        return 0;
+    }
+    uint8_t *a = (uint8_t *)o->arr.data + (size_t)start * o->arr.esz;
+    if (set) memcpy(a, b, (size_t)len * o->arr.esz);
+    else memcpy(b, a, (size_t)len * o->arr.esz);
+    return 0;
+}
+
+/* A Java string as UTF-16 */
+static uint32_t utf16_of(const char *s, uint16_t *out, uint32_t max)
+{
+    uint32_t n = 0;
+    const uint8_t *p = (const uint8_t *)(s ? s : "");
+    while (*p) {
+        uint32_t cp;
+        if (*p < 0x80) cp = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu); p += 2; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { cp = ((p[0] & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); p += 3; }
+        else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) {
+            cp = ((p[0] & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu); p += 4;
+        } else { cp = 0xFFFD; p++; }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            if (out && n < max) out[n] = (uint16_t)(0xD800 + (cp >> 10));
+            n++;
+            if (out && n < max) out[n] = (uint16_t)(0xDC00 + (cp & 0x3FF));
+            n++;
+        } else { if (out && n < max) out[n] = (uint16_t)cp; n++; }
+    }
+    return n;
+}
+static uint32_t jni_string_chars(uint32_t str, uint32_t is_copy)
+{
+    const char *u = tl_jni_string(from_h(str));
+    uint32_t n = utf16_of(u, NULL, 0);
+    uint32_t p = a32x_malloc((n + 1) * 2);
+    if (!p) return 0;
+    utf16_of(u, (uint16_t *)(void *)host(p), n);
+    store16(p + n * 2, 0);
+    if (is_copy) store8(is_copy, 1);
+    return p;
+}
+static uint32_t jni_new_string(uint32_t chars, uint32_t len)
+{
+    const uint8_t *b = host(chars);
+    char *u = malloc((size_t)len * 3 + 1);
+    if (!u) return 0;
+    size_t k = 0;
+    for (uint32_t i = 0; b && i < len; i++) {
+        uint32_t cp = (uint32_t)b[2 * i] | ((uint32_t)b[2 * i + 1] << 8);
+        if (cp < 0x80) u[k++] = (char)cp;
+        else if (cp < 0x800) { u[k++] = (char)(0xC0 | (cp >> 6)); u[k++] = (char)(0x80 | (cp & 0x3F)); }
+        else { u[k++] = (char)(0xE0 | (cp >> 12)); u[k++] = (char)(0x80 | ((cp >> 6) & 0x3F)); u[k++] = (char)(0x80 | (cp & 0x3F)); }
+    }
+    u[k] = 0;
+    uint32_t h = to_h(tl_jni_new_string(u));
+    free(u);
+    return h;
+}
+
+static bool class_is(const tl_jclass *k, const tl_jclass *want)
+{
+    for (int n = 0; k && n < 64; k = k->super, n++)
+        if (k == want || (k->name && want->name && !strcmp(k->name, want->name))) return true;
+    return false;
 }
 
 static uint32_t jcall(int id, uint32_t *a)
 {
     (void)tl_jni_env();
+    if (id >= 34 && id <= 63) return jni_call_method(0, (id - 34) % 3);
+    if (id >= 64 && id <= 93) return jni_call_method(1, (id - 64) % 3);
+    if (id >= 114 && id <= 143) return jni_call_method(2, (id - 114) % 3);
+    if (id >= 95 && id <= 103) return jni_get_field(false);
+    if (id >= 104 && id <= 112) return jni_set_field(false);
+    if (id >= 145 && id <= 153) return jni_get_field(true);
+    if (id >= 154 && id <= 162) return jni_set_field(true);
+    if (id >= 175 && id <= 182) return to_h(tl_jni_new_prim_array("ZBCSIJFD"[id - 175], a[1]));
+    if (id >= 183 && id <= 190) return jni_get_elements(a[1], a[2]);
+    if (id >= 191 && id <= 198) return jni_release_elements(a[1], a[2], a[3]);
+    if (id >= 199 && id <= 206) return jni_array_region(false);
+    if (id >= 207 && id <= 214) return jni_array_region(true);
     switch (id) {
     case J_GetVersion: return 0x00010006;
     case J_FindClass: {
@@ -686,11 +1001,40 @@ static uint32_t jcall(int id, uint32_t *a)
         if (!c) tl_log_line("a32: FindClass %s failed", n ? n : "?");
         return to_h(c);
     }
+    case 10: return to_h(tl_jni_class_super(from_h(a[1])));           /* GetSuperclass */
+    case 11: {                                                        /* IsAssignableFrom */
+        jobj *s = from_h(a[1]), *t = from_h(a[2]);
+        return s && t && s->kind == TL_K_CLASS && t->kind == TL_K_CLASS && class_is(s->klass.jc, t->klass.jc);
+    }
+    case 13: tl_jni_set_pending(from_h(a[1])); return 0;              /* Throw */
+    case 18:                                                          /* FatalError */
+        tl_log_line("a32: JNI FatalError: %s", host(a[1]) ? (const char *)host(a[1]) : "");
+        CPU.r[R_PC] = SENTINEL;
+        return 0;
+    case 19: return 0;                                                /* PushLocalFrame */
+    case 20: return a[1];                                             /* PopLocalFrame */
+    case 22: pin_h(a[1], false); return 0;                            /* DeleteGlobalRef */
+    case 25: return a[1];                                             /* NewLocalRef */
+    case 26: return 0;                                                /* EnsureLocalCapacity */
+    case 27: {                                                        /* AllocObject */
+        jobj *c = from_h(a[1]);
+        return c && c->kind == TL_K_CLASS ? to_h(tl_jni_new_object(c->klass.jc)) : 0;
+    }
+    case 28: return jni_new_object(0);
+    case 29: return jni_new_object(1);
+    case 30: return jni_new_object(2);
+    case 32: {                                                        /* IsInstanceOf */
+        jobj *o = from_h(a[1]), *c = from_h(a[2]);
+        if (!o) return 1;
+        return c && c->kind == TL_K_CLASS && class_is(o->cls, c->klass.jc);
+    }
     case J_ExceptionCheck: return tl_jni_pending() ? 1 : 0;
     case J_ExceptionClear: tl_jni_clear(); return 0;
     case J_ExceptionOccurred: return to_h(tl_jni_pending_object());
-    case J_NewGlobalRef: return a[1];
-    case J_DeleteLocalRef: return 0;
+    case J_NewGlobalRef: pin_h(a[1], true); return a[1];
+    case 226: pin_h(a[1], true); return a[1];                         /* NewWeakGlobalRef */
+    case 227: pin_h(a[1], false); return 0;                           /* DeleteWeakGlobalRef */
+    case J_DeleteLocalRef: free_h(a[1]); return 0;
     case J_IsSameObject: return a[1] == a[2];
     case J_GetObjectClass: {
         jobj *o = from_h(a[1]);
@@ -712,25 +1056,6 @@ static uint32_t jcall(int id, uint32_t *a)
         tl_jfield *f = tl_jni_field(c->klass.jc, nm, sg ? sg : "", id == J_GetStaticFieldID);
         return to_fid(f);
     }
-    case J_CallObjectMethod:
-    case J_CallBooleanMethod:
-    case J_CallIntMethod:
-    case J_CallVoidMethod:
-        return jni_invoke(0, a);
-    case J_CallStaticObjectMethod:
-    case J_CallStaticIntMethod:
-    case J_CallStaticVoidMethod:
-        return jni_invoke(2, a);
-    case J_NewObject: {
-        jobj *c = from_h(a[1]);
-        if (!c || c->kind != TL_K_CLASS) return 0;
-        jobj *o = tl_jni_new_object(c->klass.jc);
-        uint32_t saved = a[1];
-        a[1] = to_h(o);
-        jni_invoke(0, a);
-        a[1] = saved;
-        return to_h(o);
-    }
     case J_ThrowNew: {
         jobj *c = from_h(a[1]);
         const char *msg = (const char *)host(a[2]);
@@ -740,49 +1065,76 @@ static uint32_t jcall(int id, uint32_t *a)
     case J_ExceptionDescribe:
         tl_log_line("a32: JNI exception pending");
         return 0;
-    case J_GetObjectField:
-    case J_GetIntField: {
-        jobj *o = from_h(a[1]); tl_jfield *f = from_fid(a[2]);
-        jvalue *s = o && f ? tl_jni_field_slot(o, f) : NULL;
-        if (!s) return 0;
-        return (id == J_GetObjectField) ? to_h(s->l) : (uint32_t)s->i;
-    }
-    case J_SetObjectField: {
-        jobj *o = from_h(a[1]); tl_jfield *f = from_fid(a[2]);
-        jvalue *s = o && f ? tl_jni_field_slot(o, f) : NULL;
-        if (s) s->l = from_h(a[3]);
-        return 0;
-    }
-    case J_GetStaticObjectField: {
-        tl_jfield *f = from_fid(a[2]);
-        jobj *c = from_h(a[1]);
-        jvalue *s = c && f ? tl_jni_field_slot(c, f) : NULL;
-        return s ? to_h(s->l) : 0;
-    }
-    case J_SetStaticObjectField: {
-        tl_jfield *f = from_fid(a[2]);
-        jobj *c = from_h(a[1]);
-        jvalue *s = c && f ? tl_jni_field_slot(c, f) : NULL;
-        if (s) s->l = from_h(a[3]);
-        return 0;
-    }
+    case 163: return jni_new_string(a[1], a[2]);                      /* NewString */
+    case 164: return utf16_of(tl_jni_string(from_h(a[1])), NULL, 0); /* GetStringLength */
+    case 165: case 224: return jni_string_chars(a[1], a[2]);          /* GetStringChars, GetStringCritical */
+    case 166: case 225: a32x_free(a[2]); return 0;                    /* ReleaseStringChars, ReleaseStringCritical */
     case J_NewStringUTF: {
         const char *s = (const char *)host(a[1]);
         return to_h(tl_jni_new_string(s ? s : ""));
+    }
+    case 168: {                                                       /* GetStringUTFLength */
+        const char *u = tl_jni_string(from_h(a[1]));
+        return u ? (uint32_t)strlen(u) : 0;
     }
     case J_GetStringUTFChars: {
         jobj *s = from_h(a[1]);
         const char *u = tl_jni_string(s);
         if (!u) return 0;
-        uint32_t p = halloc((uint32_t)strlen(u) + 1);
-        if (p) memcpy(host(p), u, strlen(u) + 1);
+        size_t n = strlen(u) + 1;
+        uint32_t p = a32x_malloc((uint32_t)n);
+        if (p) memcpy(host(p), u, n);
+        if (a[2]) store8(a[2], 1);
         return p;
     }
-    case J_ReleaseStringUTFChars: return 0;
+    case J_ReleaseStringUTFChars: a32x_free(a[2]); return 0;
+    case 220: {                                                       /* GetStringRegion(str, start, len, buf) */
+        const char *u = tl_jni_string(from_h(a[1]));
+        uint32_t n = utf16_of(u, NULL, 0), start = a[2], len = a[3];
+        uint16_t *tmp = calloc(n + 1, 2);
+        if (!tmp) return 0;
+        utf16_of(u, tmp, n);
+        uint8_t *b = host(a[4]);
+        if (b && start + len <= n) memcpy(b, tmp + start, (size_t)len * 2);
+        free(tmp);
+        return 0;
+    }
+    case 221: {                                                       /* GetStringUTFRegion: characters start..start+len, as UTF-8 */
+        const char *u = tl_jni_string(from_h(a[1]));
+        uint8_t *b = host(a[4]);
+        if (!u || !b) return 0;
+        const char *p = u;
+        for (uint32_t i = 0; *p && i < a[2]; i++) { p++; while ((*p & 0xC0) == 0x80) p++; }
+        const char *e = p;
+        for (uint32_t i = 0; *e && i < a[3]; i++) { e++; while ((*e & 0xC0) == 0x80) e++; }
+        memcpy(b, p, (size_t)(e - p));
+        b[e - p] = 0;
+        return 0;
+    }
     case J_GetArrayLength: {
         jobj *o = from_h(a[1]);
-        return o && (o->kind == TL_K_PRIM_ARRAY || o->kind == TL_K_OBJ_ARRAY) ? o->arr.len : 0;
+        if (o && o->kind == TL_K_PRIM_ARRAY) return o->arr.len;
+        if (o && o->kind == TL_K_OBJ_ARRAY) return o->oarr.len;
+        return 0;
     }
+    case 172: {                                                       /* NewObjectArray(len, class, init) */
+        jobj *c = from_h(a[2]);
+        jobj *arr = tl_jni_new_obj_array(c && c->kind == TL_K_CLASS ? c->klass.jc : tl_jni_class("java/lang/Object"), a[1]);
+        jobj *init = from_h(a[3]);
+        if (arr && init) for (uint32_t i = 0; i < arr->oarr.len; i++) arr->oarr.v[i] = init;
+        return to_h(arr);
+    }
+    case 173: {                                                       /* GetObjectArrayElement */
+        jobj *o = from_h(a[1]);
+        return o && o->kind == TL_K_OBJ_ARRAY && a[2] < o->oarr.len ? to_h(o->oarr.v[a[2]]) : 0;
+    }
+    case 174: {                                                       /* SetObjectArrayElement */
+        jobj *o = from_h(a[1]);
+        if (o && o->kind == TL_K_OBJ_ARRAY && a[2] < o->oarr.len) o->oarr.v[a[2]] = from_h(a[3]);
+        return 0;
+    }
+    case 222: return jni_get_elements(a[1], a[2]);                    /* GetPrimitiveArrayCritical */
+    case 223: return jni_release_elements(a[1], a[2], a[3]);          /* ReleasePrimitiveArrayCritical */
     case J_GetJavaVM: {
         uint32_t *out = (uint32_t *)host(a[1]);
         if (out) *out = JNI_VM;
@@ -801,6 +1153,9 @@ static uint32_t jcall(int id, uint32_t *a)
         }
         return 0;
     }
+    case 216: return 0;                                               /* UnregisterNatives */
+    case 217: case 218: return 0;                                     /* MonitorEnter, MonitorExit */
+    case 232: return 1;                                               /* GetObjectRefType: local */
     default:
         tl_log_line("a32: JNI #%d not translated yet", id);
         return 0;
@@ -839,6 +1194,8 @@ static uint32_t lookup_export(const char *nm)
     }
     return 0;
 }
+uint32_t tl_a32_lookup(const char *name) { return lookup_export(name); }
+uint32_t tl_a32_sentinel(void) { return SENTINEL; }
 
 static struct a32_mapped *meta(tl_lib *L)
 {
@@ -1081,14 +1438,19 @@ static void do_import(int idx)
         CPU.r[R_PC] = CPU.r[R_LR];
         return;
     }
+    /* return to the caller unless the handler ends the call (abort, exit, FatalError) or moves it (longjmp) */
+    CPU.r[R_PC] = CPU.r[R_LR];
     if (idx >= (int)JNI_SLOT) {
         /* JNI: r0 = env, r1.. args. id = idx - JNI_SLOT */
         uint32_t args[8] = { CPU.r[0], CPU.r[1], CPU.r[2], CPU.r[3], load32(CPU.r[R_SP]), load32(CPU.r[R_SP]+4), load32(CPU.r[R_SP]+8), load32(CPU.r[R_SP]+12) };
         CPU.r[0] = jcall(idx - (int)JNI_SLOT, args);
-        CPU.r[R_PC] = CPU.r[R_LR];
         return;
     }
-    if (idx < 0 || idx >= Gnimp) { CPU.r[R_PC] = CPU.r[R_LR]; return; }
+    if (idx < 0 || idx >= Gnimp) return;
+    if (Gimp_kind[idx] == 1) {
+        ((a32x_fn)Gimp_fn[idx])(&CPU, Gimp_data[idx]);
+        return;
+    }
     const char *nm = Gimp_name[idx];
     uint32_t r0 = CPU.r[0], r1 = CPU.r[1], r2 = CPU.r[2], r3 = CPU.r[3];
     typedef uint32_t (*f3)(uint32_t, uint32_t, uint32_t);
@@ -1112,7 +1474,6 @@ static void do_import(int idx)
         if (h && h != wrap_abort) CPU.r[0] = ((imp4)h)(r0, r1, r2, r3);
         else tl_log_line("a32: import %s unhooked", nm);
     }
-    CPU.r[R_PC] = CPU.r[R_LR];
 }
 
 /* An svc from guest code running on Dynarmic: an import slot, the return sentinel, or a system call. */
@@ -1629,9 +1990,11 @@ static uint32_t thread_stack(void)
 
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
-    uint32_t save[16]; uint32_t cpsr = CPU.cpsr;
+    uint32_t save[16]; uint32_t cpsr = CPU.cpsr, fpscr = CPU.fpscr;
+    uint64_t dsave[16];
     uint32_t sp = CPU.r[R_SP];
     memcpy(save, CPU.r, sizeof(save));
+    memcpy(dsave, CPU.d, sizeof(dsave));
     memset(CPU.r, 0, sizeof(CPU.r));
     CPU.r[0] = r0; CPU.r[1] = r1; CPU.r[2] = r2; CPU.r[3] = r3;
     CPU.r[R_SP] = (sp >= GHEAP && sp <= GSTACK) ? sp : thread_stack();
@@ -1646,7 +2009,9 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
         }
     }
     int32_t r = (int32_t)CPU.r[0];
+    Glast_r1 = CPU.r[1];
     memcpy(CPU.r, save, sizeof(save)); CPU.cpsr = cpsr;
+    memcpy(CPU.d, dsave, sizeof(dsave)); CPU.fpscr = fpscr;
     return r;
 }
 
@@ -1698,19 +2063,26 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     uint32_t pc = tl_a32_va(fn);
     uint32_t r0 = JNI_ENV;
     uint32_t r1 = (m->flags & 8) ? to_h(m->cls->jc->mirror) : to_h(self);
-    uint32_t r2 = 0, r3 = 0;
-    uint32_t extra[16]; int ne = 0;
+    uint32_t extra[96]; int ne = 0;
     int ng = 2; /* env, this/class already in r0 r1 */
     uint32_t rs[4] = { r0, r1, 0, 0 };
-    for (int i = 0; i < m->nparams; i++) {
+    for (int i = 0; i < m->nparams && ne < 94; i++) {
         char k = m->shorty[1 + i];
         uint32_t lo, hi = 0; int wide = 0;
-        if (k == 'J' || k == 'D') { wide = 1; lo = (uint32_t)params[i].j; hi = (uint32_t)(params[i].j >> 32); }
-        else if (k == 'F') lo = (uint32_t)params[i].i;
+        if (k == 'J' || k == 'D') { wide = 1; lo = (uint32_t)params[i].j; hi = (uint32_t)((uint64_t)params[i].j >> 32); }
         else if (k == 'L' || k == '[') lo = to_h(params[i].l);
-        else lo = (uint32_t)params[i].i;
-        if (ng < 4) rs[ng++] = lo; else extra[ne++] = lo;
-        if (wide) { if (ng < 4) rs[ng++] = hi; else extra[ne++] = hi; }
+        else if (k == 'Z') lo = params[i].z;
+        else if (k == 'B') lo = (uint32_t)(int32_t)params[i].b;
+        else if (k == 'C') lo = params[i].c;
+        else if (k == 'S') lo = (uint32_t)(int32_t)params[i].s;
+        else lo = (uint32_t)params[i].i;   /* I, and F as its bits (soft-float) */
+        if (wide) {
+            /* AAPCS: a 64-bit value takes an even register pair (r2:r3), else an 8-aligned stack slot */
+            if (ng & 1) ng++;
+            if (ng < 4) { rs[ng++] = lo; rs[ng++] = hi; }
+            else { ng = 4; if (ne & 1) extra[ne++] = 0; extra[ne++] = lo; extra[ne++] = hi; }
+        } else if (ng < 4) rs[ng++] = lo;
+        else extra[ne++] = lo;
     }
     /* arguments past r3 go on this thread's guest stack, where the callee's sp will be */
     uint32_t save_sp = CPU.r[R_SP];
@@ -1723,7 +2095,10 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     char rk = m->shorty[0];
     if (rk == 'L' || rk == '[') ret->l = from_h((uint32_t)r);
     else if (rk == 'Z') { ret->j = 0; ret->z = (uint8_t)r; }
-    else if (rk == 'J' || rk == 'D') ret->j = (int64_t)(uint32_t)r;
+    else if (rk == 'J' || rk == 'D') ret->j = (int64_t)(((uint64_t)Glast_r1 << 32) | (uint32_t)r);
+    else if (rk == 'B') ret->i = (int8_t)r;
+    else if (rk == 'C') ret->i = (uint16_t)r;
+    else if (rk == 'S') ret->i = (int16_t)r;
     else ret->i = r;
     return !tl_jni_pending();
 }
