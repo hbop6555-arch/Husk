@@ -38,6 +38,7 @@ uint32_t tl_a32_alloc(uint32_t n);                       /* guest heap; 0 if the
 uint8_t *tl_a32_host(uint32_t va);
 uint32_t tl_a32_intern_host(void *p);                    /* host pointer as a 32-bit handle */
 void *tl_a32_hostptr(uint32_t h);
+void tl_a32_forget_host(uint32_t h);                   /* the handle's host object is gone */
 uint32_t tl_a32_env_va(void);
 uint32_t tl_a32_vm_va(void);
 uint32_t tl_a32_ref(jobj *o);
