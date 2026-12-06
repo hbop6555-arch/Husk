@@ -425,7 +425,19 @@ static void tex_swap(EGLDisplay d, EGLSurface s, void *win)
     a_glBindFramebuffer(0x8CA8, (unsigned)old_fb);
     tl_nwindow_post(win, buf, w, h, true);
 }
+static EGLBoolean swap_buffers(EGLDisplay d, EGLSurface s);
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+/* Each swap in an autorelease pool: a game's own render thread (a pthread whose implicit pool drains only when it ends) would
+ * otherwise keep what Metal autoreleases at present and read-back time, every frame. */
 static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
+{
+    void *pool = objc_autoreleasePoolPush();
+    EGLBoolean r = swap_buffers(d, s);
+    objc_autoreleasePoolPop(pool);
+    return r;
+}
+static EGLBoolean swap_buffers(EGLDisplay d, EGLSurface s)
 {
     void *texwin = tex_window_of(s);
     if (texwin) { tex_swap(d, s, texwin); return EGL_TRUE; }
