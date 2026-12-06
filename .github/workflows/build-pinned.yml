@@ -40,6 +40,15 @@ jobs:
           git sparse-checkout init --cone
           git sparse-checkout set Source/ThirdParty/ANGLE Configurations Tools/Scripts Tools/ccache
           git checkout --detach "$C"
+      - name: Borrow the pieces built from the developer's private trees (PS4 layer, Android Java runtime) from official Husk 3.4
+        run: |
+          set -x
+          curl -fL -o /tmp/official.ipa https://github.com/Leviidev/Husk/releases/download/3.4/Husk.ipa
+          rm -rf /tmp/official && mkdir -p /tmp/official && unzip -q /tmp/official.ipa -d /tmp/official
+          mkdir -p build/ios-arm64/lib build/java-runtime
+          cp /tmp/official/Payload/Husk.app/Frameworks/libhuskps4.dylib build/ios-arm64/lib/
+          rsync -a /tmp/official/Payload/Husk.app/java-runtime/ build/java-runtime/
+          ls -la build/ios-arm64/lib build/java-runtime
       - name: Build
         run: |
           mkdir -p build
