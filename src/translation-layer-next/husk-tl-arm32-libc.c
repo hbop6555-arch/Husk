@@ -1032,73 +1032,127 @@ static void x_closedir(a32dyn_cpu *c, void *d)
     if (g) { st32(g, 0); a32x_free(g); }
     c->r[0] = 0;
 }
-/* mmap: memory in the guest, a file's bytes read into it (a game maps its data files read-only) */
-/* A file's mapping comes from the heap and goes back to it at munmap: Score! maps each stored asset (texture, sound) and
- * unmaps it after loading, and page-aligned memory (tl_a32_alloc) is never given back, so the 256 MiB would run out.
- * Anonymous mappings stay page-aligned (an allocator may count on that) and are kept. */
+/* mmap/munmap/mremap: memory in the guest, a file's bytes read into it (a game maps its data files read-only).
+ *
+ * Every mapping is recorded (address, length, file or anonymous). munmap frees one only when it is unmapped whole: Android
+ * keeps the rest of a partly unmapped mapping, and freeing the whole block then let the heap hand out memory the game was
+ * still reading. A mapping given back is filled with 0xa5 and waits in a queue (up to 64 MiB) before its memory is used
+ * again, so a read after munmap shows as 0xa5a5a5a5 instead of another object's data (Score!'s font crash called through
+ * a vtable that held text).
+ *  - file mappings come from the heap (Score! maps each stored asset and unmaps it after loading; page-aligned memory
+ *    from the loader is never given back, so the 256 MiB would run out) and go back to it;
+ *  - anonymous ones stay page-aligned (an allocator may count on that) and are reused for anonymous mappings of the same size;
+ *  - MAP_FIXED at an address inside guest memory fills that place, as the game asked, instead of mapping somewhere else;
+ *  - mremap moves a recorded mapping and gives back the old one; shrinking one shortens its record. */
 #define MAX_FMAPS 4096
-static uint32_t g_fmaps[MAX_FMAPS], g_fmap_len[MAX_FMAPS];
+static struct { uint32_t va, len; uint8_t anon; } g_maps[MAX_FMAPS];
 static pthread_mutex_t g_fmaps_lk = PTHREAD_MUTEX_INITIALIZER;
-static void x_mmap(a32dyn_cpu *c, void *d)
+#define FMAP_QUAR 512
+static struct { uint32_t va, len; uint8_t anon; } g_quar[FMAP_QUAR];
+static uint32_t g_quar_head, g_quar_n, g_quar_bytes;
+#define ANON_POOL 256
+static struct { uint32_t va, len; } g_anon_pool[ANON_POOL];
+static uint32_t g_anon_pool_n;
+
+static void map_note(uint32_t va, uint32_t len, bool anon)
 {
-    uint32_t len = c->r[1], flags = c->r[3];
-    int fd = (int)ARG(c, 4);
-    uint32_t off = ARG(c, 5);
-    bool file = !(flags & 0x20) && fd >= 0;
-    uint32_t p = file ? a32x_malloc(len ? len : 1) : aligned_alloc32(4096, (len + 4095u) & ~4095u);
-    if (!p) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }
-    memset(H(p), 0, len);
-    if (file) {
-        ssize_t r = pread(fd, H(p), len, (off_t)off);
-        if (r < 0) {
-            static atomic_int said;
-            if (atomic_fetch_add(&said, 1) < 8) tl_log_line("a32: mmap of fd %d at %u (%u bytes): read failed (%s)", fd, off, len, strerror(errno));
-        }
-        pthread_mutex_lock(&g_fmaps_lk);
-        for (int i = 0; i < MAX_FMAPS; i++) if (!g_fmaps[i]) { g_fmaps[i] = p; g_fmap_len[i] = len; break; }
-        pthread_mutex_unlock(&g_fmaps_lk);
-    }
-    c->r[0] = p;
+    pthread_mutex_lock(&g_fmaps_lk);
+    for (int i = 0; i < MAX_FMAPS; i++) if (!g_maps[i].va) { g_maps[i].va = va; g_maps[i].len = len; g_maps[i].anon = anon; break; }
+    pthread_mutex_unlock(&g_fmaps_lk);
 }
-/* va..va+len unmaps one of our file mappings whole: forget it and give its size. Part of one (Android keeps the rest
- * mapped) is not taken: freeing the whole block then let the heap hand out memory the game was still reading. */
-static uint32_t fmap_take(uint32_t va, uint32_t len)
+/* va..va+len unmaps a recorded mapping whole: forget it, and give its length and kind (0: not one, or only part of one) */
+static uint32_t map_take(uint32_t va, uint32_t len, bool *anon)
 {
     uint32_t got = 0;
     pthread_mutex_lock(&g_fmaps_lk);
     for (int i = 0; va && i < MAX_FMAPS; i++) {
-        uint32_t b = g_fmaps[i], n = g_fmap_len[i];
-        if (!b || va < b || va >= b + (n ? n : 1)) continue;
-        if (va == b && len >= n) { g_fmaps[i] = 0; got = n ? n : 1; }
+        uint32_t b = g_maps[i].va, n = g_maps[i].len;
+        if (!b || va < b || va >= b + n) continue;
+        if (va == b && len >= n) { got = n; *anon = g_maps[i].anon; g_maps[i].va = 0; }
         else {
             static atomic_int said;
             if (atomic_fetch_add(&said, 1) < 8)
-                tl_log_line("a32: munmap(0x%x, %u) is part of the file mapping 0x%x (%u bytes): kept", va, len, b, n);
+                tl_log_line("a32: munmap(0x%x, %u) is part of the mapping 0x%x (%u bytes): kept", va, len, b, n);
         }
         break;
     }
     pthread_mutex_unlock(&g_fmaps_lk);
     return got;
 }
-/* Unmapped file mappings wait (filled with 0xa5) before the heap may reuse them, up to 64 MiB: reads after munmap
- * show as 0xa5a5a5a5 instead of another object's data (Score!'s font crash calls through a vtable that holds text). */
-#define FMAP_QUAR 512
-static uint32_t g_quar[FMAP_QUAR], g_quar_len[FMAP_QUAR], g_quar_head, g_quar_n, g_quar_bytes;
-static void x_munmap(a32dyn_cpu *c, void *d)
+static bool map_shrink(uint32_t va, uint32_t len)   /* mremap to a smaller size: the record ends there */
 {
-    uint32_t va = c->r[0], n = fmap_take(va, c->r[1]);
-    c->r[0] = 0;
-    if (!n) return;
+    bool ours = false;
+    pthread_mutex_lock(&g_fmaps_lk);
+    for (int i = 0; va && i < MAX_FMAPS; i++) if (g_maps[i].va == va) { if (len < g_maps[i].len) g_maps[i].len = len; ours = true; break; }
+    pthread_mutex_unlock(&g_fmaps_lk);
+    return ours;
+}
+/* A mapping given back: poisoned, queued, and the oldest in the queue really freed (heap) or pooled (anonymous) */
+static void map_release(uint32_t va, uint32_t n, bool anon)
+{
     memset(H(va), 0xa5, n);
-    uint32_t drop[FMAP_QUAR]; int nd = 0;
+    struct { uint32_t va, len; uint8_t anon; } drop[FMAP_QUAR];
+    int nd = 0;
     pthread_mutex_lock(&g_fmaps_lk);
     while (g_quar_n && (g_quar_n == FMAP_QUAR || g_quar_bytes + n > (64u << 20))) {
         uint32_t k = (g_quar_head + FMAP_QUAR - g_quar_n) % FMAP_QUAR;
-        drop[nd++] = g_quar[k]; g_quar_bytes -= g_quar_len[k]; g_quar_n--;
+        drop[nd].va = g_quar[k].va; drop[nd].len = g_quar[k].len; drop[nd].anon = g_quar[k].anon; nd++;
+        g_quar_bytes -= g_quar[k].len; g_quar_n--;
     }
-    g_quar[g_quar_head] = va; g_quar_len[g_quar_head] = n; g_quar_head = (g_quar_head + 1) % FMAP_QUAR; g_quar_n++; g_quar_bytes += n;
+    g_quar[g_quar_head].va = va; g_quar[g_quar_head].len = n; g_quar[g_quar_head].anon = anon;
+    g_quar_head = (g_quar_head + 1) % FMAP_QUAR; g_quar_n++; g_quar_bytes += n;
+    for (int i = 0; i < nd; i++)
+        if (drop[i].anon && g_anon_pool_n < ANON_POOL) { g_anon_pool[g_anon_pool_n].va = drop[i].va; g_anon_pool[g_anon_pool_n].len = drop[i].len; g_anon_pool_n++; }
     pthread_mutex_unlock(&g_fmaps_lk);
-    for (int i = 0; i < nd; i++) a32x_free(drop[i]);
+    for (int i = 0; i < nd; i++) if (!drop[i].anon) a32x_free(drop[i].va);
+}
+static uint32_t anon_get(uint32_t size)   /* page-aligned zeroed memory: a pooled block of this size, or new */
+{
+    uint32_t p = 0;
+    pthread_mutex_lock(&g_fmaps_lk);
+    for (uint32_t i = 0; i < g_anon_pool_n; i++)
+        if (g_anon_pool[i].len == size) { p = g_anon_pool[i].va; g_anon_pool[i] = g_anon_pool[--g_anon_pool_n]; break; }
+    pthread_mutex_unlock(&g_fmaps_lk);
+    if (!p) p = aligned_alloc32(4096, size);
+    if (p) memset(H(p), 0, size);
+    return p;
+}
+static void x_mmap(a32dyn_cpu *c, void *d)
+{
+    uint32_t addr = c->r[0], len = c->r[1], flags = c->r[3];
+    int fd = (int)ARG(c, 4);
+    uint32_t off = ARG(c, 5);
+    bool file = !(flags & 0x20) && fd >= 0;
+    if (!len) { set_errno(EINVAL); c->r[0] = (uint32_t)-1; return; }
+    uint32_t p;
+    if ((flags & 0x10) && addr && H(addr) && H(addr + len - 1)) {        /* MAP_FIXED inside guest memory: that place */
+        p = addr;
+        memset(H(p), 0, len);
+    } else if (file) {
+        p = a32x_malloc(len);
+        if (p) { memset(H(p), 0, len); map_note(p, len, false); }
+    } else {
+        uint32_t size = (len + 4095u) & ~4095u;
+        p = anon_get(size);
+        if (p) map_note(p, size, true);
+    }
+    if (!p) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }
+    if (file) {
+        ssize_t r = pread(fd, H(p), len, (off_t)off);
+        if (r < 0) {
+            static atomic_int said;
+            if (atomic_fetch_add(&said, 1) < 8) tl_log_line("a32: mmap of fd %d at %u (%u bytes): read failed (%s)", fd, off, len, strerror(errno));
+        }
+    }
+    c->r[0] = p;
+}
+static void x_munmap(a32dyn_cpu *c, void *d)
+{
+    uint32_t va = c->r[0], len = (c->r[1] + 4095u) & ~4095u;
+    bool anon = false;
+    uint32_t n = map_take(va, len < c->r[1] ? c->r[1] : len, &anon);
+    c->r[0] = 0;
+    if (n) map_release(va, n, anon);
 }
 
 /* ------------------------------------------------------------------ math (soft-float: floats in r0.., doubles in r0:r1, r2:r3) */
@@ -2297,12 +2351,23 @@ static void x_utimes(a32dyn_cpu *c, void *d)
 static void x_mremap(a32dyn_cpu *c, void *d)
 {
     uint32_t old = c->r[0], os = c->r[1], ns = c->r[2];
-    if (ns <= os) { c->r[0] = old; return; }
+    if (!ns) { set_errno(EINVAL); c->r[0] = (uint32_t)-1; return; }
+    if (ns <= os) { map_shrink(old, ns); c->r[0] = old; return; }
     if (!(c->r[3] & 1)) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }   /* MREMAP_MAYMOVE not given */
-    uint32_t p = aligned_alloc32(4096, (ns + 4095u) & ~4095u);
-    if (!p) { set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return; }
-    memset(H(p), 0, ns);
+    bool anon = true;
+    uint32_t osr = (os + 4095u) & ~4095u;
+    uint32_t n = map_take(old, osr < os ? os : osr, &anon);                      /* recorded: moved, and the old given back */
+    bool file = n && !anon;
+    uint32_t size = file ? ns : (ns + 4095u) & ~4095u;
+    uint32_t p = file ? a32x_malloc(size) : anon_get(size);
+    if (!p) {
+        if (n) map_note(old, n, anon);
+        set_errno(ENOMEM); c->r[0] = (uint32_t)-1; return;
+    }
+    memset(H(p), 0, size);
     if (H(old)) memcpy(H(p), H(old), os);
+    map_note(p, size, !file);
+    if (n) map_release(old, n, anon);
     c->r[0] = p;
 }
 static void x_fgetpos(a32dyn_cpu *c, void *d)
