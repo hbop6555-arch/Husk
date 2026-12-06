@@ -1848,6 +1848,91 @@ NAT(VMCL_findLoaded)
 int tl_dvm_class_path(const char **out, int max);
 NAT(VMCL_bootEntries) { UNUSED; const char *v[64]; int n = tl_dvm_class_path(v, 64); *ret = L(string_array(v, n)); return true; }
 
+/* ================================================================== charsets by name */
+
+/*
+ * new String(bytes, "EUC-KR") and getBytes("Shift_JIS"): the runtime's own converters cover only UTF-8, UTF-16, Latin-1 and
+ * ASCII (ICU's charset natives do not load here), so every other name threw UnsupportedEncodingException -- which games
+ * catch and carry on with an empty string. Gamevil's games keep all their Korean-encoded text that way and showed blank
+ * dialogue. Named charsets go through iOS's converters instead: its IANA table plus the Java names it lacks.
+ */
+static CFStringEncoding java_charset(jobj *name)
+{
+    const char *n = tl_jni_string(name);
+    if (!n) return kCFStringEncodingInvalidId;
+    static const struct { const char *java; CFStringEncoding cf; } alias[] = {
+        { "KSC5601", kCFStringEncodingDOSKorean }, { "KS_C_5601-1987", kCFStringEncodingDOSKorean },
+        { "EUC-KR", kCFStringEncodingDOSKorean }, { "EUC_KR", kCFStringEncodingDOSKorean }, { "MS949", kCFStringEncodingDOSKorean },
+        { "x-windows-949", kCFStringEncodingDOSKorean }, { "CP949", kCFStringEncodingDOSKorean },
+        { "MS932", kCFStringEncodingDOSJapanese }, { "windows-31j", kCFStringEncodingDOSJapanese }, { "SJIS", kCFStringEncodingDOSJapanese },
+        { "Shift_JIS", kCFStringEncodingDOSJapanese }, { "GBK", kCFStringEncodingDOSChineseSimplif }, { "CP936", kCFStringEncodingDOSChineseSimplif },
+        { "MS936", kCFStringEncodingDOSChineseSimplif }, { "GB2312", kCFStringEncodingDOSChineseSimplif }, { "GB18030", kCFStringEncodingGB_18030_2000 },
+        { "Big5", kCFStringEncodingBig5 }, { "MS950", kCFStringEncodingDOSChineseTrad },
+        { "UTF8", kCFStringEncodingUTF8 }, { "UTF-8", kCFStringEncodingUTF8 }, { "UTF-16LE", kCFStringEncodingUTF16LE },
+        { "UTF-16BE", kCFStringEncodingUTF16BE }, { "UTF-16", kCFStringEncodingUTF16BE }, { "ISO-8859-1", kCFStringEncodingISOLatin1 },
+        { "ISO8859_1", kCFStringEncodingISOLatin1 }, { "latin1", kCFStringEncodingISOLatin1 }, { "US-ASCII", kCFStringEncodingASCII },
+        { "ASCII", kCFStringEncodingASCII },
+    };
+    for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) if (!strcasecmp(n, alias[i].java)) return alias[i].cf;
+    CFStringRef s = CFStringCreateWithCString(NULL, n, kCFStringEncodingUTF8);
+    if (!s) return kCFStringEncodingInvalidId;
+    CFStringEncoding e = CFStringConvertIANACharSetNameToEncoding(s);
+    CFRelease(s);
+    return e;
+}
+static bool unsupported(jobj *name)
+{
+    const char *n = tl_jni_string(name);
+    return dvm_throw("java/io/UnsupportedEncodingException", "%s", n ? n : "null");
+}
+static bool decode_named(jobj *b, int32_t off, int32_t len, jobj *name, jvalue *ret)
+{
+    if (!b) return npe("bytes");
+    if (!name) return npe("charsetName");
+    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > b->arr.len)
+        return dvm_throw("java/lang/StringIndexOutOfBoundsException", "offset %d, count %d, length %u", off, len, b->arr.len);
+    CFStringEncoding e = java_charset(name);
+    if (e == kCFStringEncodingInvalidId) return unsupported(name);
+    const uint8_t *p = (const uint8_t *)b->arr.data + off;
+    if (e == kCFStringEncodingUTF8) { *ret = L(from_utf8(p, len)); return true; }   /* the runtime's own, with Java's replacements */
+    if (e == kCFStringEncodingISOLatin1) { *ret = L(from_bytes(b, off, len, 0)); return true; }
+    bool bom = len >= 2 && ((p[0] == 0xFE && p[1] == 0xFF) || (p[0] == 0xFF && p[1] == 0xFE));
+    CFStringRef s = CFStringCreateWithBytes(NULL, p, len, e, bom);
+    if (!s && e == kCFStringEncodingDOSKorean) s = CFStringCreateWithBytes(NULL, p, len, kCFStringEncodingEUC_KR, false);
+    if (!s) s = CFStringCreateWithBytes(NULL, p, len, kCFStringEncodingISOLatin1, false);   /* never fails: bytes as Latin-1 */
+    CFIndex n = s ? CFStringGetLength(s) : 0;
+    uint16_t *u = malloc((size_t)(n ? n : 1) * 2);
+    if (!u) { if (s) CFRelease(s); return dvm_throw("java/lang/OutOfMemoryError", "string"); }
+    if (n) CFStringGetCharacters(s, CFRangeMake(0, n), u);
+    if (s) CFRelease(s);
+    *ret = L(tl_dvm_string_u16(u, (int32_t)n));
+    free(u);
+    return true;
+}
+/* StringFactory.newStringFromBytes(byte[], String) and (byte[], int, int, String) */
+NAT(SF_fromBytesNamed) { (void)self; jobj *b = a[0].l; return decode_named(b, 0, b ? (int32_t)b->arr.len : 0, a[1].l, ret); }
+NAT(SF_fromBytesRangeNamed) { (void)self; return decode_named(a[0].l, a[1].i, a[2].i, a[3].l, ret); }
+/* String.getBytes(String) */
+NAT(String_getBytesNamed)
+{
+    jobj *name = a[0].l;
+    if (!name) return npe("charsetName");
+    CFStringEncoding e = java_charset(name);
+    if (e == kCFStringEncodingInvalidId) return unsupported(name);
+    int32_t n; const uint16_t *s = chars(self, &n);
+    CFStringRef cs = CFStringCreateWithCharacters(NULL, s, n);
+    if (!cs) return dvm_throw("java/lang/OutOfMemoryError", "string");
+    CFRange all = CFRangeMake(0, n);
+    CFIndex used = 0;
+    CFStringGetBytes(cs, all, e, '?', false, NULL, 0, &used);
+    jobj *arr = tl_jni_new_prim_array('B', (uint32_t)used);
+    if (arr && used) CFStringGetBytes(cs, all, e, '?', false, arr->arr.data, used, &used);
+    CFRelease(cs);
+    if (!arr) return dvm_throw("java/lang/OutOfMemoryError", "byte[]");
+    *ret = L(arr);
+    return true;
+}
+
 /* ================================================================== the table */
 
 typedef struct { const char *cls, *name, *sig; dvm_native_fn fn; } entry;
@@ -2199,7 +2284,12 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;
+    if (!strcmp(cls, "java/lang/StringFactory") && !strcmp(name, "newStringFromBytes")) {
+        if (!strcmp(sig, "([BLjava/lang/String;)Ljava/lang/String;")) return SF_fromBytesNamed;
+        if (!strcmp(sig, "([BIILjava/lang/String;)Ljava/lang/String;")) return SF_fromBytesRangeNamed;
+    }
     if (strcmp(cls, "java/lang/String")) return NULL;
+    if (!strcmp(name, "getBytes") && !strcmp(sig, "(Ljava/lang/String;)[B")) return String_getBytesNamed;
     if (!strcmp(name, "length") && !strcmp(sig, "()I")) return String_length;
     if (!strcmp(name, "equals") && !strcmp(sig, "(Ljava/lang/Object;)Z")) return String_equals;
     if (!strcmp(name, "hashCode") && !strcmp(sig, "()I")) return String_hashCode;
