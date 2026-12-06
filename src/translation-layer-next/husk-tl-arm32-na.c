@@ -173,7 +173,8 @@ static void after_cocos_text(jobj *self, const jvalue *a)
                 toth = tl_jni_get_field(tp.l, "totalHeight", "I").i;
                 hpl = tl_jni_get_field(tp.l, "heightPerLine", "I").i;
                 jvalue ls = tl_jni_get_field(tp.l, "lines", "[Ljava/lang/String;");
-                if (ls.l) { lines = (int)ls.l->oarr.len; if (lines > 0 && ls.l->oarr.v[0]) l0 = tl_jni_string(ls.l->oarr.v[0]); }
+                jobj *arr = (jobj *)ls.l;
+                if (arr) { lines = (int)arr->oarr.len; if (lines > 0 && arr->oarr.v[0]) l0 = tl_jni_string(arr->oarr.v[0]); }
             }
         }
     }
