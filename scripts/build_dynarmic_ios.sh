@@ -75,7 +75,18 @@ sub(cb, "    std::uint32_t* m_memory;\n",
 asp = "src/dynarmic/backend/arm64/address_space.cpp"
 sub(asp, "code(mem.ptr(), mem.ptr())", "code(mem.wptr(), mem.ptr())")
 sub(asp, "CodeGenerator c{mem.ptr(), mem.ptr()};", "CodeGenerator c{mem.wptr(), mem.ptr()};", every=True)
-sub("src/dynarmic/common/spin_lock_arm64.cpp", "code{mem.ptr(), mem.ptr()}", "code{mem.wptr(), mem.ptr()}")
+sl = "src/dynarmic/common/spin_lock_arm64.cpp"
+sub(sl, "code{mem.ptr(), mem.ptr()}", "code{mem.wptr(), mem.ptr()}")
+# The spin lock's code block was a global, so it asked for JIT memory while the app was starting,
+# before StikJIT attached: that failed (bad_alloc in a static constructor) and Husk died at launch.
+# Build it the first time a lock is taken instead, which is inside a running Jit.
+sub(sl, "std::once_flag flag;\nSpinLockImpl impl;\n",
+    "std::once_flag flag;\nSpinLockImpl* g_impl;\n"
+    "void husk_spin_init() { g_impl = new SpinLockImpl(); g_impl->Initialize(); }\n")
+sub(sl, "    std::call_once(flag, &SpinLockImpl::Initialize, impl);\n    impl.lock(&storage);",
+    "    std::call_once(flag, husk_spin_init);\n    g_impl->lock(&storage);")
+sub(sl, "    std::call_once(flag, &SpinLockImpl::Initialize, impl);\n    impl.unlock(&storage);",
+    "    std::call_once(flag, husk_spin_init);\n    g_impl->unlock(&storage);")
 print("dynarmic: Husk patches applied")
 PY
 
@@ -100,4 +111,5 @@ for lib in dynarmic mcl fmt; do
 done
 rsync -a --include='*/' --include='*.h' --include='*.hpp' --exclude='*' "$SRC/src/" "$OUT/include/dynarmic-src/"
 rsync -a --include='*/' --include='*.h' --include='*.hpp' --exclude='*' "$SRC/externals/mcl/include/" "$OUT/include/dynarmic-src/"
+touch "$OUT/lib/.dynarmic-v2"
 echo "==> $(ls -lh "$OUT"/lib/libdynarmic.a | awk '{print $5}') libdynarmic.a staged to $OUT/lib"
