@@ -35,6 +35,7 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
 bool tl_a32_active(void);                                /* a 32-bit library is loaded this session */
 void tl_a32_reset(void);                                 /* drop the guest map so another APK can load */
 uint32_t tl_a32_alloc(uint32_t n);                       /* guest heap; 0 if the map is full */
+uint32_t tl_a32_find_exidx(uint32_t pc, uint32_t *count); /* the .ARM.exidx table (and its entries) of the library holding pc */
 uint8_t *tl_a32_host(uint32_t va);
 uint32_t tl_a32_intern_host(void *p);                    /* host pointer as a 32-bit handle */
 void *tl_a32_hostptr(uint32_t h);
