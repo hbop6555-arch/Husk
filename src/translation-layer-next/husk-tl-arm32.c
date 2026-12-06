@@ -1200,6 +1200,8 @@ static uint32_t lookup_export(const char *nm)
 }
 uint32_t tl_a32_lookup(const char *name) { return lookup_export(name); }
 uint32_t tl_a32_sentinel(void) { return SENTINEL; }
+static void *resolve_imp(const char *name);
+uint32_t tl_a32_import(const char *name) { return (uint32_t)(uintptr_t)resolve_imp(name); }
 
 static struct a32_mapped *meta(tl_lib *L)
 {
