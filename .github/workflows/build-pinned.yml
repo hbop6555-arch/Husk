@@ -3,7 +3,7 @@ on:
   workflow_dispatch: {}
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -13,12 +13,15 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/ios-arm64
-          key: husk-deps-${{ github.run_id }}
-          restore-keys: husk-deps-
+          key: husk-x27-deps-${{ github.run_id }}
+          restore-keys: husk-x27-deps-
       - name: Tools
         run: |
           set -x
-          X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sw_vers
+          ls -d /Applications/Xcode*.app
+          X=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$X" ] || X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
           sudo xcode-select -s "$X"
           xcodebuild -version
           df -h /
@@ -54,8 +57,9 @@ jobs:
           mkdir -p build
           set -o pipefail
           # Xcode 26.6 (iOS 26.5 SDK) rejects ProfileView's iOS 16 SwiftUI at a 15.5 target; the phone is iOS 27
-          sed -i '' 's/iOS: "15.5"/iOS: "16.0"/' src/app/project.yml
-          grep -n 'iOS: "16.0"' src/app/project.yml
+          # only the iOS 26.x SDK needed this; the official build (iOS 27 SDK) keeps 15.5
+          xcrun --sdk iphoneos --show-sdk-version | grep -q '^2[0-6]\.' && sed -i '' 's/iOS: "15.5"/iOS: "16.0"/' src/app/project.yml || true
+          grep -n 'iOS: "1[56]' src/app/project.yml
           # android-system (fonts, CA certs) also comes from the developer's LineageOS image: copy it into the app before signing
           perl -0pi -e 's#(\[ -d "\$APP" \] \|\| \{)#rsync -a /tmp/official/Payload/Husk.app/android-system/ "\$APP/android-system/"\necho "==> android-system: \$(find "\$APP/android-system" -type f | wc -l) files"\n$1#' scripts/package_ipa.sh
           grep -n 'android-system' scripts/package_ipa.sh
@@ -65,7 +69,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/ios-arm64
-          key: husk-deps-${{ github.run_id }}
+          key: husk-x27-deps-${{ github.run_id }}
       - name: Disk
         if: always()
         run: df -h /
