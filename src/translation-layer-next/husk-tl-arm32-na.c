@@ -144,10 +144,49 @@ static void after_nexus_drawtext(jobj *self, const jvalue *a)
     if (t) tl_log_line("nexusfont:   \"%.80s\"", t);
 }
 
+/* Diagnostics for cocos2d-x labels (Soccer Superstars draws its text through Cocos2dxBitmap.createTextBitmap; the
+ * word-wrapped ones, with a box size, come out blank): the label's text, font, size, alignment and box, and how
+ * cocos2d's own computeTextProperty splits it (lines, widest line, total height). First 40 calls. */
+static void after_cocos_text(jobj *self, const jvalue *a)
+{
+    (void)self;
+    static atomic_int n;
+    int k = atomic_fetch_add(&n, 1);
+    if (k >= 40) return;
+    const char *C = "org/cocos2dx/lib/Cocos2dxBitmap";
+    const char *txt = a[0].l ? tl_jni_string(a[0].l) : NULL, *font = a[1].l ? tl_jni_string(a[1].l) : NULL;
+    jobj *cls = tl_jni_class_object(C);
+    int lines = -1, maxw = -1, toth = -1, hpl = -1;
+    const char *l0 = NULL;
+    if (cls && a[0].l && a[1].l) {
+        jvalue np[3]; memset(np, 0, sizeof(np));
+        np[0].l = a[1].l; np[1].i = a[2].i; np[2].i = a[3].i;
+        jvalue paint = tl_jni_call(cls, "newPaint", "(Ljava/lang/String;II)Landroid/graphics/Paint;", np);
+        if (tl_jni_pending()) { tl_log_line("cocostext: newPaint threw"); tl_jni_clear(); paint.l = NULL; }
+        if (paint.l) {
+            jvalue cp[4]; memset(cp, 0, sizeof(cp));
+            cp[0].l = a[0].l; cp[1].l = paint.l; cp[2].i = a[4].i; cp[3].i = a[5].i;
+            jvalue tp = tl_jni_call(cls, "computeTextProperty", "(Ljava/lang/String;Landroid/graphics/Paint;II)Lorg/cocos2dx/lib/Cocos2dxBitmap$TextProperty;", cp);
+            if (tl_jni_pending()) { tl_log_line("cocostext: computeTextProperty threw"); tl_jni_clear(); tp.l = NULL; }
+            if (tp.l) {
+                maxw = tl_jni_get_field(tp.l, "maxWidth", "I").i;
+                toth = tl_jni_get_field(tp.l, "totalHeight", "I").i;
+                hpl = tl_jni_get_field(tp.l, "heightPerLine", "I").i;
+                jvalue ls = tl_jni_get_field(tp.l, "lines", "[Ljava/lang/String;");
+                if (ls.l) { lines = (int)ls.l->oarr.len; if (lines > 0 && ls.l->oarr.v[0]) l0 = tl_jni_string(ls.l->oarr.v[0]); }
+            }
+        }
+    }
+    tl_log_line("cocostext #%d: font %s size %d align %#x box %dx%d (arg7 %d): %d lines, widest %d, height %d (%d per line); text \"%.60s\" first line \"%.40s\"",
+                k, font ? font : "NULL", a[2].i, a[3].i, a[4].i, a[5].i, a[6].i, lines, maxw, toth, hpl, txt ? txt : "(null)", l0 ? l0 : "");
+}
+
 /* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;
+    if (!strcmp(cls, "org/cocos2dx/lib/Cocos2dxBitmap") && !strcmp(name, "createTextBitmap") && !strcmp(sig, "(Ljava/lang/String;Ljava/lang/String;IIIII)V"))
+        return after_cocos_text;
     return NULL;
 }
