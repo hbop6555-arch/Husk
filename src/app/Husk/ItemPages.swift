@@ -346,6 +346,23 @@ struct GamePage: View {
         Task { try? await Task.sleep(nanoseconds: 500_000_000); reporting = subject }
     }
 
+    /// End the game still loaded in this process (its threads stopped, its libraries and Java classes dropped, the 32-bit
+    /// guest space reset) and play this one, without Husk exiting, so JIT stays on. The same unload the mass test uses
+    /// between games; Close Husk to Play stays as the clean fallback.
+    private func switchInProcess() {
+        preparing = "Ending the other game…"
+        HuskLog.log("tl", "native: switching to \(app.label) in this session")
+        CrashReport.gameEnded()
+        DispatchQueue.global(qos: .userInitiated).async {
+            husk_native_unload()
+            DispatchQueue.main.async {
+                preparing = nil
+                if husk_native_loaded_apk() == nil { play() }
+                else { prepareFailed = "The other game did not stop. Use Close Husk to Play instead." }
+            }
+        }
+    }
+
     /// Full screen, or in a window over Husk when Multitasking says so for this app.
     private func start() {
         if app.report?.runsOnNativeRuntime == true || app.report?.webKind != nil, AppWindows.opensInWindow(app) {
@@ -430,8 +447,15 @@ struct GamePage: View {
         } else if let preparing {
             HStack(spacing: 10) { ProgressView(); Text(preparing).foregroundStyle(.secondary).lineLimit(1) }
                 .frame(maxWidth: .infinity).frame(height: 50)
-        } else if blockedBy != nil {
-            BigButton(title: "Close Husk to Play", systemImage: "xmark.circle", prominent: false) { confirmQuit = true }
+        } else if let other = blockedBy {
+            VStack(spacing: 8) {
+                // Unloading in this process keeps JIT attached, so the next game starts without StikDebug again.
+                // Not for full Android (the VM), which only closes with Husk.
+                if other != "Android", Launcher.jitOn || JITLess.enabled {
+                    BigButton(title: "Switch Without Closing Husk", systemImage: "arrow.triangle.2.circlepath") { switchInProcess() }
+                }
+                BigButton(title: "Close Husk to Play", systemImage: "xmark.circle", prominent: false) { confirmQuit = true }
+            }
         } else if !Launcher.jitOn && !JITLess.enabled {
             if jit.busy {
                 HStack(spacing: 10) { ProgressView(); Text(jit.status ?? "Turning on JIT…").foregroundStyle(.secondary) }
