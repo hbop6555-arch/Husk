@@ -732,12 +732,23 @@ static uint32_t guest_file(FILE *f)
     uint32_t p = a32x_malloc(16);
     if (!p) { fclose(f); g_files[i] = NULL; return 0; }
     st32(p, FILE_MAGIC); st32(p + 4, (uint32_t)i); st32(p + 8, 0); st32(p + 12, 0);
+    /* bionic's FILE keeps its descriptor as a short at +14 (_file), and code reads it there instead of calling
+       fileno(): Score!'s CXGSFile_AndroidMemMap mmaps fileno-by-hand of an fdopen'd asset, and with 0 there it
+       mapped stdin, so no stored asset (missing.png included) ever loaded and the game retried for ever */
+    st16(p + 14, (uint16_t)fileno(f));
     return p;
 }
 static const char *gpath(uint32_t va, char *buf, size_t n)
 {
     const char *p = S(va);
     if (!p) return NULL;
+    /* getcwd() says "/data/data/app", and a game that joins it to a host path it got from Java with the leading '/'
+       dropped (Football Heroes' "/data/data/app/private/var/mobile/.../cache/x.db") means that host path */
+    if (!strncmp(p, "/data/data/", 11)) {
+        const char *h = strstr(p, "/private/var/");
+        if (!h) h = strstr(p, "/var/mobile/");
+        if (h) { snprintf(buf, n, "%s", h); return buf; }
+    }
     return tl_path_resolve(p, buf, n);
 }
 /* The first opens that fail, with the path the game asked for and where it went: a game that waits on a missing file
