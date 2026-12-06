@@ -1257,6 +1257,7 @@ void tl_javaapp_stop(void)
     if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
+    { void tl_audio_reset(void); tl_audio_reset(); }   /* the old app's threads may still feed its music (husk-tl-dvm-audio.c) */
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
     jvalue r;
     if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
@@ -1281,6 +1282,14 @@ void tl_javaapp_stop(void)
             else if (prefs.l) tl_jni_call((jobj *)prefs.l, "clear", "()V", NULL);
         }
         if (tl_jni_pending()) tl_jni_clear();
+        /* The window roots are a static list that resetSession leaves alone: the old app's window stayed on top, took the
+         * layout and the focus calls, and the next app's GL view never got its surface (Score! after Soccer: no frames). */
+        if (tl_dvm_defines_class("husk/ViewRoot")) {
+            jvalue roots;
+            if (tl_dvm_call_static("husk/ViewRoot", "roots", "()Ljava/util/ArrayList;", NULL, &roots) && roots.l)
+                tl_jni_call((jobj *)roots.l, "clear", "()V", NULL);
+            if (tl_jni_pending()) tl_jni_clear();
+        }
     }
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
