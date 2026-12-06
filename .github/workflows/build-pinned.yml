@@ -11,7 +11,7 @@ jobs:
           submodules: recursive
       - name: Syntax check the 32-bit layer
         run: |
-          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -Isrc/translation-layer-next -Isrc/translation-layer -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion src/translation-layer-next/husk-tl-arm32.c src/translation-layer-next/husk-tl-arm32-libc.c
+          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -Isrc/translation-layer-next -Isrc/translation-layer -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion src/translation-layer-next/husk-tl-arm32.c src/translation-layer-next/husk-tl-arm32-libc.c src/translation-layer-next/husk-tl-arm32-na.c
       - name: Restore built dependencies
         uses: actions/cache/restore@v4
         with:
