@@ -1068,7 +1068,9 @@ static uint32_t map_take(uint32_t va, uint32_t len, bool *anon)
     for (int i = 0; va && i < MAX_FMAPS; i++) {
         uint32_t b = g_mmaps[i].va, n = g_mmaps[i].len;
         if (!b || va < b || va >= b + n) continue;
-        if (va == b && len >= n) { got = n; *anon = g_mmaps[i].anon; g_mmaps[i].va = 0; }
+        /* whole, or all but the last partial page: Score! unmaps its asset mappings with the length rounded down to whole pages
+         * (20480 of a 21431-byte mapping), which on Android leaves one page mapped and here kept the whole block */
+        if (va == b && (len >= n || n - len < 4096u)) { got = n; *anon = g_mmaps[i].anon; g_mmaps[i].va = 0; }
         else {
             static atomic_int said;
             if (atomic_fetch_add(&said, 1) < 8)
