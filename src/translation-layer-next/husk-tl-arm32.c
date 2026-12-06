@@ -581,8 +581,28 @@ static uint32_t wrap_asset_open(uint32_t am, uint32_t name, uint32_t mode, uint3
     const char *n = (const char *)host(name);
     void *mgr = tl_a32_hostptr(am);
     if (!mgr) mgr = tl_bionic_find("AAssetManager_fromJava") ? ((void *(*)(void *, void *))tl_bionic_find("AAssetManager_fromJava"))(tl_jni_env(), NULL) : NULL;
-    void *asset = open && n ? open(mgr, n, (int)mode) : NULL;
+    if (!open || !n) return 0;
+    /* names as games pass them: "/data/x" and "./data/x" mean "data/x"; and a name whose case differs from the
+       APK's (Score!'s "Data/FE/UI/..." against assets/data/fe/ui/...) is tried again in lower case */
+    while (n[0] == '/' || (n[0] == '.' && n[1] == '/')) n += n[0] == '/' ? 1 : 2;
+    void *asset = open(mgr, n, (int)mode);
+    if (!asset) {
+        char low[512]; size_t i = 0;
+        for (; n[i] && i < sizeof(low) - 1; i++) low[i] = (char)((n[i] >= 'A' && n[i] <= 'Z') ? n[i] + 32 : n[i]);
+        low[i] = 0;
+        if (strcmp(low, n)) asset = open(mgr, low, (int)mode);
+    }
+    static _Atomic int found, missed;
+    if (asset) { if (atomic_fetch_add(&found, 1) < 3) tl_log_line("a32: asset %s opened", n); }
+    else if (atomic_fetch_add(&missed, 1) < 40) tl_log_line("a32: asset %s not in the APK", n);
     return tl_a32_intern_host(asset);
+}
+/* AAssetManager_fromJava(env, obj): Husk has one asset manager; the guest gets a handle to it (it was stubbed to 0) */
+static uint32_t wrap_asset_mgr(uint32_t env, uint32_t obj, uint32_t a, uint32_t b)
+{
+    (void)env; (void)obj; (void)a; (void)b;
+    void *(*fj)(void *, void *) = tl_bionic_find("AAssetManager_fromJava");
+    return tl_a32_intern_host(fj ? fj(tl_jni_env(), NULL) : NULL);
 }
 static uint32_t wrap_asset_read(uint32_t ast, uint32_t buf, uint32_t n, uint32_t a)
 {
@@ -759,6 +779,7 @@ static void seed_imports(void)
     intern_imp("ALooper_pollAll", (void *)(uintptr_t)wrap_looper_poll, 0);
     intern_imp("ALooper_addFd", (void *)(uintptr_t)wrap_looper_addfd, 0);
     intern_imp("AAssetManager_open", (void *)(uintptr_t)wrap_asset_open, 0);
+    intern_imp("AAssetManager_fromJava", (void *)(uintptr_t)wrap_asset_mgr, 0);
     intern_imp("AAsset_read", (void *)(uintptr_t)wrap_asset_read, 0);
     intern_imp("AAsset_close", (void *)(uintptr_t)wrap_asset_close, 0);
     intern_imp("AAsset_getLength", (void *)(uintptr_t)wrap_asset_len, 0);
@@ -1655,8 +1676,9 @@ static void trail_signal(int sig, siginfo_t *si, void *uc)
 }
 /* A game that stops drawing without crashing (Score!: a black screen after 14 frames) says nothing. Every 5 s this
  * looks at the frame count; after 20 s without a new frame it writes, once per stall, what each guest thread is
- * doing: how many imports it made since the last look, whether it is blocked inside one, and its last 8. */
-unsigned long tl_javaapp_frames(void);   /* husk-tl-dvm-android.c */
+ * doing: how many imports it made since the last look, whether it is blocked inside one, and its last ones. */
+unsigned long husk_unity_frames(void);   /* husk-tl-unity-app.c: the frames the game drew ("alive: N frames"); the java app's own
+                                          * tl_javaapp_frames counts Husk's compositor ticks, which go on while the game is stuck */
 static void stall_thread_dump(void)
 {
     static unsigned seen[64];
@@ -1668,7 +1690,7 @@ static void stall_thread_dump(void)
         seen[t] = n;
         tl_log_line("a32:  thread %d: %u imports in all, %u lately, %s", t, n, d,
                     T->inside ? "blocked inside its last one:" : d ? "running:" : "in guest code, no imports lately; last ones:");
-        unsigned first = n > 8 ? n - 8 : 0;
+        unsigned first = n > TRAIL ? n - TRAIL : 0;   /* all it keeps: a loop longer than 8 imports showed only in part */
         for (unsigned i = first; i < n; i++) {
             unsigned s = i % TRAIL;
             int idx = T->idx[s];
@@ -1689,7 +1711,7 @@ static void *stall_watch(void *arg)
     for (;;) {
         sleep(5);
         if (!Gused) { last = ~0ul; still = said = 0; continue; }
-        unsigned long f = tl_javaapp_frames();
+        unsigned long f = husk_unity_frames();
         if (f != last) { last = f; still = 0; said = 0; continue; }
         if (++still >= 4 && !said) { said = 1; stall_thread_dump(); }
     }
