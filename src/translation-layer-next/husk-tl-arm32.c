@@ -604,9 +604,20 @@ static uint32_t wrap_asset_open(uint32_t am, uint32_t name, uint32_t mode, uint3
         low[i] = 0;
         if (strcmp(low, n)) asset = open(mgr, low, (int)mode);
     }
-    static _Atomic int found, missed;
-    if (asset) { if (atomic_fetch_add(&found, 1) < 3) tl_log_line("a32: asset %s opened", n); }
-    else if (atomic_fetch_add(&missed, 1) < 40) tl_log_line("a32: asset %s not in the APK", n);
+    /* Texture lookups probe one extension after another (Score! tries .pvrx .pvr .png .bmp .jpg .tga), so their misses are
+     * normal and get a cap of their own; other misses, and every font or data file, are always worth a line. */
+    static _Atomic int found, missed, missed_img, other;
+    const char *dot = strrchr(n, '.');
+    char ext[8] = { 0 };
+    for (int i = 0; dot && i < 7 && dot[i + 1]; i++) ext[i] = (char)((dot[i + 1] >= 'A' && dot[i + 1] <= 'Z') ? dot[i + 1] + 32 : dot[i + 1]);
+    bool img = !strcmp(ext, "pvrx") || !strcmp(ext, "pvr") || !strcmp(ext, "png") || !strcmp(ext, "bmp") || !strcmp(ext, "jpg") || !strcmp(ext, "tga");
+    bool note = !strcmp(ext, "fnt") || strstr(n, "font") || strstr(n, "Font");
+    if (asset) {
+        if (note) { if (atomic_fetch_add(&other, 1) < 200) tl_log_line("a32: asset %s opened (%lld bytes)", n,
+                        tl_bionic_find("AAsset_getLength") ? (long long)((off_t (*)(void *))tl_bionic_find("AAsset_getLength"))(asset) : -1LL); }
+        else if (atomic_fetch_add(&found, 1) < 3) tl_log_line("a32: asset %s opened", n);
+    }
+    else if (img ? atomic_fetch_add(&missed_img, 1) < 40 : atomic_fetch_add(&missed, 1) < 200) tl_log_line("a32: asset %s not in the APK", n);
     return tl_a32_intern_host(asset);
 }
 /* AAssetManager_fromJava(env, obj): Husk has one asset manager; the guest gets a handle to it (it was stubbed to 0) */
@@ -673,6 +684,9 @@ static uint32_t egl_configs_out(void **cfg, int n, uint32_t out, int size)
     for (int i = 0; i < k; i++) o[i] = tl_a32_intern_host(cfg[i]);
     return (uint32_t)k;
 }
+/* The game's own eglSwapBuffers calls: a NativeActivity game draws on its own thread, and Husk's compositor keeps counting
+ * frames (views over it) even when that thread is stuck, so the stall watcher looks at these once there are any. */
+static _Atomic unsigned long Gguest_swaps;
 static uint32_t wrap_egl(const char *name, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
     void *fn = tl_egl_resolve(name);
@@ -714,6 +728,7 @@ static uint32_t wrap_egl(const char *name, uint32_t r0, uint32_t r1, uint32_t r2
         return tl_a32_intern_host(((void *(*)(void *, void *, const int *))fn)(EH(r0), EH(r1), (const int *)host(r2)));
     if (!strcmp(name, "eglMakeCurrent"))
         return (uint32_t)((int (*)(void *, void *, void *, void *))fn)(EH(r0), EH(r1), EH(r2), EH(r3));   /* four arguments: the context is r3 */
+    if (name[3] == 'S' && !strcmp(name, "eglSwapBuffers")) atomic_fetch_add(&Gguest_swaps, 1);
     if (!strcmp(name, "eglSwapBuffers") || !strcmp(name, "eglDestroySurface") || !strcmp(name, "eglDestroyContext"))
         return (uint32_t)((int (*)(void *, void *))fn)(EH(r0), EH(r1));
     if (!strcmp(name, "eglGetCurrentContext") || !strcmp(name, "eglGetCurrentDisplay"))
@@ -1770,7 +1785,8 @@ static void *stall_watch(void *arg)
         if (!Gused) { last = ~0ul; still = said = 0; continue; }
         if (still + 1 >= 4 && !said) {}   /* the dump below compares with the previous look */
         else for (int t = 0; t < nGtrails && t < 64; t++) if (Gtrails[t]) Gstall_seen[t] = __atomic_load_n(&Gtrails[t]->n, __ATOMIC_ACQUIRE);
-        unsigned long f = husk_unity_frames();
+        unsigned long gs = atomic_load(&Gguest_swaps);
+        unsigned long f = gs ? gs : husk_unity_frames();
         if (f != last) { last = f; still = 0; said = 0; continue; }
         if (++still >= 4 && !said) { said = 1; stall_thread_dump(); }
     }
