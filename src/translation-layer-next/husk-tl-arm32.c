@@ -30,6 +30,7 @@
 #include "husk-tl-arm32-x.h"
 
 void *tl_nwindow_get(void);
+void husk_release_unused_compressed_heap(void);   /* husk-tl-bionic-io.c */
 
 #define A32_TAG  0xA320000000000000ull
 #define GSIZE    (256u << 20)
@@ -1218,6 +1219,10 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
 {
     if (!tl_a32_is_elf(file, flen)) return false;
     if (!Gmem) {
+        /* The 4 GiB Husk holds at JIT setup for a JavaScript engine's heap (V8, Dart) is never used by a 32-bit game, and a
+         * sideloaded Husk has only ~8 GiB of address space: give it back before the guest space, Jits and threads need theirs */
+        husk_release_unused_compressed_heap();
+        tl_log_line("a32: released the unused 4 GiB JavaScript heap reservation");
         Gmem = calloc(1, GSIZE);
         if (!Gmem) { tl_log_line("a32: no host memory for the 256 MiB guest space"); return false; }
         trail_install();
