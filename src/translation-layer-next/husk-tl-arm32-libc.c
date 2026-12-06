@@ -737,12 +737,22 @@ static const char *gpath(uint32_t va, char *buf, size_t n)
     if (!p) return NULL;
     return tl_path_resolve(p, buf, n);
 }
+/* The first opens that fail, with the path the game asked for and where it went: a game that waits on a missing file
+ * says which one. */
+static void log_open_fail(const char *what, uint32_t va, const char *host_path, int err)
+{
+    static atomic_int n;
+    if (atomic_fetch_add(&n, 1) >= 60) return;
+    tl_log_line("a32: %s \"%s\" failed (%s)%s%s", what, S(va) ? S(va) : "?", strerror(err),
+                host_path && S(va) && strcmp(host_path, S(va)) ? " -> " : "",
+                host_path && S(va) && strcmp(host_path, S(va)) ? host_path : "");
+}
 static void x_fopen(a32dyn_cpu *c, void *d)
 {
     char b[1100];
     const char *p = gpath(c->r[0], b, sizeof(b)), *m = S(c->r[1]);
     FILE *f = p && m ? fopen(p, m) : NULL;
-    if (!f) { set_errno(errno); c->r[0] = 0; return; }
+    if (!f) { int e = p ? errno : ENOENT; log_open_fail("fopen", c->r[0], p, e); set_errno(e); c->r[0] = 0; return; }
     c->r[0] = guest_file(f);
 }
 static void x_fdopen(a32dyn_cpu *c, void *d)
@@ -882,6 +892,7 @@ static void x_open(a32dyn_cpu *c, void *d)
     char b[1100];
     const char *p = gpath(c->r[0], b, sizeof(b));
     int fd = p ? open(p, host_open_flags(c->r[1]), (int)(c->r[2] & 0777)) : -1;
+    if (fd < 0) log_open_fail("open", c->r[0], p, p ? errno : ENOENT);
     c->r[0] = ret_errno(fd);
 }
 static void x_lseek(a32dyn_cpu *c, void *d) { c->r[0] = ret_errno((long)lseek((int)c->r[0], (int32_t)c->r[1], (int)c->r[2])); }
@@ -1768,12 +1779,102 @@ static void x_gzseek(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); c->r[0] =
 static void x_gztell(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); c->r[0] = g ? (uint32_t)gztell(g) : (uint32_t)-1; }
 static void x_gzgets(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); char *p = (char *)H(c->r[1]); c->r[0] = g && p && gzgets(g, p, (int)c->r[2]) ? c->r[1] : 0; }
 
-/* ------------------------------------------------------------------ OpenSL ES: no audio yet */
+/* ------------------------------------------------------------------ OpenSL ES: silent */
 
+/*
+ * An engine that says yes to everything and plays nothing. Reporting OpenSL as unsupported is not enough: games
+ * seldom check slCreateEngine's result and call through the object it should have returned. Every OpenSL object and
+ * interface here is a guest block whose first word is its method table; the methods are import slots.
+ * A buffer queue never calls back (nothing is played), so a game that refills from the callback just stops feeding it.
+ */
+static uint32_t data_block(uint32_t n);
+static struct { uint32_t guid; const char *name; } g_sl_iid[48];
+static int g_sl_niid;
+static pthread_mutex_t g_sl_lk = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_sl_obj_vt, g_sl_engine_vt, g_sl_play_vt, g_sl_bq_vt, g_sl_vol_vt, g_sl_generic_vt;
+
+static void sl_ok(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
+static void sl_out0(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); c->r[0] = 0; }                     /* Get*(self, *out) */
+static void sl_out00(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); st32(c->r[2], 0); c->r[0] = 0; }  /* Get*(self, *a, *b) */
+static void sl_obj_state(a32dyn_cpu *c, void *d) { st32(c->r[1], 2); c->r[0] = 0; }               /* SL_OBJECT_STATE_REALIZED */
+static void sl_duration(a32dyn_cpu *c, void *d) { st32(c->r[1], 0xFFFFFFFFu); c->r[0] = 0; }       /* SL_TIME_UNKNOWN */
+static void sl_bq_state(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); st32(c->r[1] + 4, 0); c->r[0] = 0; }
+static void sl_set_play(a32dyn_cpu *c, void *d) { st32(c->r[0] + 4, c->r[1]); c->r[0] = 0; }      /* kept in the interface */
+static void sl_get_play(a32dyn_cpu *c, void *d) { uint32_t s = ld32(c->r[0] + 4); st32(c->r[1], s ? s : 1); c->r[0] = 0; }
+
+static uint32_t sl_table(const char *const *names, int n)
+{
+    uint32_t vt = data_block(4u * (uint32_t)n);
+    for (int i = 0; vt && i < n; i++) st32(vt + 4u * (uint32_t)i, tl_a32_import(names[i]));
+    return vt;
+}
+static void sl_tables(void)
+{
+    if (g_sl_obj_vt) return;
+    static const char *const obj[] = {   /* Realize Resume GetState GetInterface RegisterCallback AbortAsyncOperation Destroy
+                                            SetPriority GetPriority SetLossOfControlInterfaces */
+        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_obj_state", "__husk_sl_get_itf", "__husk_sl_ok", "__husk_sl_ok",
+        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_out00", "__husk_sl_ok" };
+    static const char *const eng[] = {   /* Create LEDDevice VibraDevice AudioPlayer AudioRecorder MidiPlayer Listener
+                                            3DGroup OutputMix MetadataExtractor ExtensionObject; Query*; IsExtensionSupported */
+        "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create",
+        "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create",
+        "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+    static const char *const play[] = {  /* SetPlayState GetPlayState GetDuration GetPosition RegisterCallback
+                                            SetCallbackEventsMask GetCallbackEventsMask SetMarkerPosition ClearMarkerPosition
+                                            GetMarkerPosition SetPositionUpdatePeriod GetPositionUpdatePeriod */
+        "__husk_sl_set_play", "__husk_sl_get_play", "__husk_sl_duration", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_ok",
+        "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+    static const char *const bq[] = {    /* Enqueue Clear GetState RegisterCallback */
+        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_bq_state", "__husk_sl_ok" };
+    static const char *const vol[] = {   /* SetVolumeLevel GetVolumeLevel GetMaxVolumeLevel SetMute GetMute
+                                            EnableStereoPosition IsEnabledStereoPosition SetStereoPosition GetStereoPosition */
+        "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok",
+        "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+    static const char *gen[32];
+    for (int i = 0; i < 32; i++) gen[i] = "__husk_sl_ok";
+    g_sl_engine_vt = sl_table(eng, 15);
+    g_sl_play_vt = sl_table(play, 12);
+    g_sl_bq_vt = sl_table(bq, 4);
+    g_sl_vol_vt = sl_table(vol, 9);
+    g_sl_generic_vt = sl_table(gen, 32);
+    g_sl_obj_vt = sl_table(obj, 10);
+}
+static uint32_t sl_block(uint32_t vt)
+{
+    uint32_t b = data_block(16);
+    if (b) { st32(b, vt); st32(b + 4, 0); }
+    return b;
+}
+static void sl_create(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    sl_tables();
+    st32(c->r[1], sl_block(g_sl_obj_vt));
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_get_itf(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    sl_tables();
+    const char *nm = "";
+    for (int i = 0; i < g_sl_niid; i++) if (g_sl_iid[i].guid == c->r[1]) { nm = g_sl_iid[i].name; break; }
+    uint32_t vt = g_sl_generic_vt;
+    if (!strcmp(nm, "SL_IID_ENGINE")) vt = g_sl_engine_vt;
+    else if (!strcmp(nm, "SL_IID_PLAY")) vt = g_sl_play_vt;
+    else if (strstr(nm, "BUFFERQUEUE")) vt = g_sl_bq_vt;
+    else if (!strcmp(nm, "SL_IID_VOLUME")) vt = g_sl_vol_vt;
+    st32(c->r[2], sl_block(vt));
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
 static void x_slCreateEngine(a32dyn_cpu *c, void *d)
 {
-    if (c->r[0]) st32(c->r[0], 0);
-    c->r[0] = 0x0C;   /* SL_RESULT_FEATURE_UNSUPPORTED: games carry on without sound */
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1)) tl_log_line("a32: OpenSL ES engine made (silent: no sound yet)");
+    sl_create(&(a32dyn_cpu){ .r = { 0, c->r[0] } }, NULL);
+    c->r[0] = 0;
 }
 
 /* ------------------------------------------------------------------ GLES 1 and 2 */
@@ -1952,6 +2053,7 @@ uint32_t a32x_data(const char *name)
             uint32_t guid = data_block(16);
             for (int i = 0; i < 16 && guid; i++) H(guid)[i] = (uint8_t)(name[7 + (i % 6)] + i);
             va = pointer_to(guid);
+            if (guid && g_sl_niid < 48) { g_sl_iid[g_sl_niid].guid = guid; g_sl_iid[g_sl_niid].name = strdup(name); g_sl_niid++; }
         }
         else if (!strcmp(name, "environ")) va = pointer_to(data_block(8));
         else if (!strcmp(name, "__page_size") || !strcmp(name, "__system_page_size")) { va = data_block(4); st32(va, 4096); }
@@ -2049,6 +2151,10 @@ static const xent g_x[] = {
     { "gzopen", x_gzopen }, { "gzread", x_gzread }, { "gzwrite", x_gzwrite }, { "gzclose", x_gzclose },
     { "gzeof", x_gzeof }, { "gzseek", x_gzseek }, { "gztell", x_gztell }, { "gzgets", x_gzgets },
     { "slCreateEngine", x_slCreateEngine },
+    { "__husk_sl_ok", sl_ok }, { "__husk_sl_out0", sl_out0 }, { "__husk_sl_out00", sl_out00 },
+    { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
+    { "__husk_sl_set_play", sl_set_play }, { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_create", sl_create },
+    { "__husk_sl_get_itf", sl_get_itf },
 };
 
 a32x_fn a32x_find(const char *name, void **data)
