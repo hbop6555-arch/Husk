@@ -59,8 +59,9 @@ static void call_cb(uint32_t cbs, int off, uint32_t act, uint32_t arg)
     if (fn) tl_a32_call(fn, act, arg, 0, 0);
 }
 
-static atomic_bool started;
-void tl_a32_na_reset(void) { atomic_store(&started, false); }   /* tl_a32_reset: the next game's activity starts again */
+static atomic_bool started, delivered;
+static uint32_t g_act, g_cbs;   /* the ANativeActivity and its callbacks, once onCreate has run */
+void tl_a32_na_reset(void) { atomic_store(&started, false); atomic_store(&delivered, false); g_act = g_cbs = 0; }   /* tl_a32_reset: the next game's activity starts again */
 
 static void after_activity_create(jobj *self, const jvalue *args)
 {
@@ -95,7 +96,19 @@ static void after_activity_create(jobj *self, const jvalue *args)
     tl_log_line("na32: ANativeActivity_onCreate at %#x for %s", entry, pkg);
     tl_a32_call(entry, act, 0, 0, 0);
     if (tl_jni_pending()) { tl_log_line("na32: a Java exception is pending after onCreate"); tl_jni_clear(); }
+    /* The rest waits for Activity.huskResume, as on Android, where onStart/onResume/the window come after the
+       activity's onCreate has returned. Delivering them here, inside super.onCreate(), let Football Heroes' engine
+       thread run before PROActivity.onCreate reached LoadSharedPreferences(): every preference call threw. */
+    g_act = act; g_cbs = cbs;
+}
 
+/* Activity.huskResume (the framework's onStart -> onResume driver has run): the lifecycle the glue waits for */
+static void after_activity_resume(jobj *self, const jvalue *args)
+{
+    (void)args;
+    uint32_t act = g_act, cbs = g_cbs;
+    if (!self || !act || get32(act + 12) == 0) return;
+    if (atomic_exchange(&delivered, true)) { call_cb(cbs, CB_RESUME, act, 0); return; }   /* a later resume */
     static int queue_token;
     uint32_t window = tl_a32_intern_host(tl_nwindow_get()), queue = tl_a32_intern_host(&queue_token);
     call_cb(cbs, CB_START, act, 0);
@@ -104,7 +117,7 @@ static void after_activity_create(jobj *self, const jvalue *args)
     call_cb(cbs, CB_WINDOW_RESIZED, act, window);
     call_cb(cbs, CB_QUEUE_CREATED, act, queue);
     call_cb(cbs, CB_FOCUS, act, 1);
-    tl_log_line("na32: lifecycle delivered (start, resume, window, input queue, focus)");
+    tl_log_line("na32: lifecycle delivered after onResume (start, resume, window, input queue, focus)");
 }
 
 /* Diagnostics for Gamevil's NexusFont (Soccer Superstars): word-wrapped text comes out blank while single lines draw.
@@ -268,6 +281,7 @@ static void after_copy_from_buffer(jobj *self, const jvalue *a)
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
+    if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;
     if (!strcmp(cls, "android/graphics/Bitmap") && !strcmp(sig, "(Ljava/nio/Buffer;)V")) {
         if (!strcmp(name, "copyPixelsToBuffer")) return after_copy_to_buffer;
