@@ -1892,7 +1892,7 @@ static uint32_t data_block(uint32_t n);
 static struct { uint32_t guid; const char *name; } g_sl_iid[48];
 static int g_sl_niid;
 static pthread_mutex_t g_sl_lk = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_sl_obj_vt, g_sl_engine_vt, g_sl_play_vt, g_sl_bq_vt, g_sl_vol_vt, g_sl_generic_vt;
+static uint32_t g_sl_obj_vt, g_sl_engine_vt, g_sl_play_vt, g_sl_bq_vt, g_sl_vol_vt, g_sl_rate_vt, g_sl_generic_vt;
 
 static void sl_ok(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
 static void sl_out0(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); c->r[0] = 0; }                     /* Get*(self, *out) */
@@ -1903,6 +1903,19 @@ static void sl_bq_state(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); st32(c->r[1]
 static void sl_set_play(a32dyn_cpu *c, void *d) { st32(c->r[0] + 4, c->r[1]); c->r[0] = 0; }      /* kept in the interface */
 static void sl_get_play(a32dyn_cpu *c, void *d) { uint32_t s = ld32(c->r[0] + 4); st32(c->r[1], s ? s : 1); c->r[0] = 0; }
 
+/* SLPlaybackRateItf: a real range (0.5x..2x), so games that clamp to it don't see a maximum of 0 */
+static void sl_set_rate(a32dyn_cpu *c, void *d) { st32(c->r[0] + 4, c->r[1] & 0xffff); c->r[0] = 0; }
+static void sl_get_rate(a32dyn_cpu *c, void *d) { uint32_t r = ld32(c->r[0] + 4); st16(c->r[1], (uint16_t)(r ? r : 1000)); c->r[0] = 0; }
+static void sl_rate_caps(a32dyn_cpu *c, void *d) { st32(c->r[2], 0x2); c->r[0] = 0; }     /* GetCapabilitiesOfRate: NOPITCHCORAUDIO */
+static void sl_rate_range(a32dyn_cpu *c, void *d)   /* GetRateRange(self, index, *min, *max, *step, *caps) */
+{
+    if (c->r[1] != 0) { c->r[0] = 2; return; }     /* SL_RESULT_PARAMETER_INVALID: one range */
+    st16(c->r[2], 500); st16(c->r[3], 2000);
+    uint32_t step = ARG(c, 4), caps = ARG(c, 5);
+    if (step) st16(step, 10);
+    if (caps) st32(caps, 0x2);
+    c->r[0] = 0;
+}
 static uint32_t sl_table(const char *const *names, int n)
 {
     uint32_t vt = data_block(4u * (uint32_t)n);
@@ -1932,12 +1945,15 @@ static void sl_tables(void)
                                             EnableStereoPosition IsEnabledStereoPosition SetStereoPosition GetStereoPosition */
         "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok",
         "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+    static const char *const rate[] = {  /* SetRate GetRate SetPropertyConstraints GetProperties GetCapabilitiesOfRate GetRateRange */
+        "__husk_sl_set_rate", "__husk_sl_get_rate", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_rate_caps", "__husk_sl_rate_range" };
     static const char *gen[32];
     for (int i = 0; i < 32; i++) gen[i] = "__husk_sl_ok";
     g_sl_engine_vt = sl_table(eng, 15);
     g_sl_play_vt = sl_table(play, 12);
     g_sl_bq_vt = sl_table(bq, 4);
     g_sl_vol_vt = sl_table(vol, 9);
+    g_sl_rate_vt = sl_table(rate, 6);
     g_sl_generic_vt = sl_table(gen, 32);
     g_sl_obj_vt = sl_table(obj, 10);
 }
@@ -1966,6 +1982,7 @@ static void sl_get_itf(a32dyn_cpu *c, void *d)
     else if (!strcmp(nm, "SL_IID_PLAY")) vt = g_sl_play_vt;
     else if (strstr(nm, "BUFFERQUEUE")) vt = g_sl_bq_vt;
     else if (!strcmp(nm, "SL_IID_VOLUME")) vt = g_sl_vol_vt;
+    else if (!strcmp(nm, "SL_IID_PLAYBACKRATE")) vt = g_sl_rate_vt;
     st32(c->r[2], sl_block(vt));
     pthread_mutex_unlock(&g_sl_lk);
     c->r[0] = 0;
@@ -2623,7 +2640,8 @@ static const xent g_x[] = {
     { "ANativeActivity_finish", x_ok }, { "ANativeActivity_setWindowFlags", x_ok }, { "ANativeActivity_showSoftInput", x_ok },
     { "ANativeActivity_hideSoftInput", x_ok },
     { "__husk_sl_ok", sl_ok }, { "__husk_sl_out0", sl_out0 }, { "__husk_sl_out00", sl_out00 },
-    { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
+    { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_set_rate", sl_set_rate }, { "__husk_sl_get_rate", sl_get_rate },
+    { "__husk_sl_rate_caps", sl_rate_caps }, { "__husk_sl_rate_range", sl_rate_range }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
     { "__husk_sl_set_play", sl_set_play }, { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_create", sl_create },
     { "__husk_sl_get_itf", sl_get_itf },
 };
