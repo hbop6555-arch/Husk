@@ -1045,7 +1045,7 @@ static void x_closedir(a32dyn_cpu *c, void *d)
  *  - MAP_FIXED at an address inside guest memory fills that place, as the game asked, instead of mapping somewhere else;
  *  - mremap moves a recorded mapping and gives back the old one; shrinking one shortens its record. */
 #define MAX_FMAPS 4096
-static struct { uint32_t va, len; uint8_t anon; } g_maps[MAX_FMAPS];
+static struct { uint32_t va, len; uint8_t anon; } g_mmaps[MAX_FMAPS];
 static pthread_mutex_t g_fmaps_lk = PTHREAD_MUTEX_INITIALIZER;
 #define FMAP_QUAR 512
 static struct { uint32_t va, len; uint8_t anon; } g_quar[FMAP_QUAR];
@@ -1057,7 +1057,7 @@ static uint32_t g_anon_pool_n;
 static void map_note(uint32_t va, uint32_t len, bool anon)
 {
     pthread_mutex_lock(&g_fmaps_lk);
-    for (int i = 0; i < MAX_FMAPS; i++) if (!g_maps[i].va) { g_maps[i].va = va; g_maps[i].len = len; g_maps[i].anon = anon; break; }
+    for (int i = 0; i < MAX_FMAPS; i++) if (!g_mmaps[i].va) { g_mmaps[i].va = va; g_mmaps[i].len = len; g_mmaps[i].anon = anon; break; }
     pthread_mutex_unlock(&g_fmaps_lk);
 }
 /* va..va+len unmaps a recorded mapping whole: forget it, and give its length and kind (0: not one, or only part of one) */
@@ -1066,9 +1066,9 @@ static uint32_t map_take(uint32_t va, uint32_t len, bool *anon)
     uint32_t got = 0;
     pthread_mutex_lock(&g_fmaps_lk);
     for (int i = 0; va && i < MAX_FMAPS; i++) {
-        uint32_t b = g_maps[i].va, n = g_maps[i].len;
+        uint32_t b = g_mmaps[i].va, n = g_mmaps[i].len;
         if (!b || va < b || va >= b + n) continue;
-        if (va == b && len >= n) { got = n; *anon = g_maps[i].anon; g_maps[i].va = 0; }
+        if (va == b && len >= n) { got = n; *anon = g_mmaps[i].anon; g_mmaps[i].va = 0; }
         else {
             static atomic_int said;
             if (atomic_fetch_add(&said, 1) < 8)
@@ -1083,7 +1083,7 @@ static bool map_shrink(uint32_t va, uint32_t len)   /* mremap to a smaller size:
 {
     bool ours = false;
     pthread_mutex_lock(&g_fmaps_lk);
-    for (int i = 0; va && i < MAX_FMAPS; i++) if (g_maps[i].va == va) { if (len < g_maps[i].len) g_maps[i].len = len; ours = true; break; }
+    for (int i = 0; va && i < MAX_FMAPS; i++) if (g_mmaps[i].va == va) { if (len < g_mmaps[i].len) g_mmaps[i].len = len; ours = true; break; }
     pthread_mutex_unlock(&g_fmaps_lk);
     return ours;
 }
