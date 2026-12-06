@@ -59,10 +59,12 @@ static void call_cb(uint32_t cbs, int off, uint32_t act, uint32_t arg)
     if (fn) tl_a32_call(fn, act, arg, 0, 0);
 }
 
+static atomic_bool started;
+void tl_a32_na_reset(void) { atomic_store(&started, false); }   /* tl_a32_reset: the next game's activity starts again */
+
 static void after_activity_create(jobj *self, const jvalue *args)
 {
     (void)args;
-    static atomic_bool started;
     if (!self || atomic_load(&started)) return;
     tl_jclass *na = tl_jni_class("android/app/NativeActivity");
     if (!na || !dvm_instance_of(self, na)) return;
@@ -105,9 +107,47 @@ static void after_activity_create(jobj *self, const jvalue *args)
     tl_log_line("na32: lifecycle delivered (start, resume, window, input queue, focus)");
 }
 
-/* Run after a Java method returns (husk-tl-dvm.c): only Activity.onCreate(Bundle), for the above. */
+/* Diagnostics for Gamevil's NexusFont (Soccer Superstars): word-wrapped text comes out blank while single lines draw.
+ * GFA_DrawText(x, y, ?, width) wraps g_strConv with Paint.breakText and a java.text.BreakIterator; log what it saw. */
+static void after_nexus_drawtext(jobj *self, const jvalue *a)
+{
+    (void)self;
+    static atomic_int n;
+    if (atomic_fetch_add(&n, 1) >= 12) return;
+    const char *C = "com/gamevil/nexus2/NexusFont";
+    jvalue s = tl_jni_get_static(C, "g_strConv", "Ljava/lang/String;");
+    jvalue p = tl_jni_get_static(C, "g_gfaPaint", "Landroid/graphics/Paint;");
+    jvalue wb = tl_jni_get_static(C, "g_wordBreaker", "Ljava/text/BreakIterator;");
+    if (tl_jni_pending()) tl_jni_clear();
+    const char *t = s.l ? tl_jni_string(s.l) : NULL;
+    int brk = -2;
+    float meas = -1;
+    if (s.l && p.l) {
+        jvalue b[4]; memset(b, 0, sizeof(b));
+        b[0].l = s.l; b[1].z = 1; b[2].f = a[3].f; b[3].l = NULL;
+        brk = tl_jni_call(p.l, "breakText", "(Ljava/lang/String;ZF[F)I", b).i;
+        jvalue m[1]; m[0].l = s.l;
+        meas = tl_jni_call(p.l, "measureText", "(Ljava/lang/String;)F", m).f;
+        if (tl_jni_pending()) { tl_log_line("nexusfont: breakText/measureText threw"); tl_jni_clear(); }
+    }
+    int first = -9, next = -9;
+    if (wb.l && s.l) {
+        jvalue st[1]; st[0].l = s.l;
+        tl_jni_call(wb.l, "setText", "(Ljava/lang/String;)V", st);
+        first = tl_jni_call(wb.l, "first", "()I", NULL).i;
+        next = tl_jni_call(wb.l, "next", "()I", NULL).i;
+        if (tl_jni_pending()) { tl_log_line("nexusfont: BreakIterator threw"); tl_jni_clear(); }
+    }
+    tl_log_line("nexusfont: DrawText(%.1f, %.1f, %d, width %.1f) text %s len %zu: breakText %d, measure %.1f, wordBreaker %s first %d next %d",
+                a[0].f, a[1].f, a[2].i, a[3].f, t ? "set" : "NULL", t ? strlen(t) : 0, brk, meas,
+                wb.l ? tl_jni_class_name(wb.l) : "NULL", first, next);
+    if (t) tl_log_line("nexusfont:   \"%.80s\"", t);
+}
+
+/* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
+    if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;
     return NULL;
 }
