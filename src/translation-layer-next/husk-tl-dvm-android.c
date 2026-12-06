@@ -1268,8 +1268,18 @@ void tl_javaapp_stop(void)
             tl_jni_set_static_field("android/content/res/Resources", "sApp", "Landroid/content/res/ResTable;", nul);
             tl_jni_set_static_field("android/content/res/Resources", "sSystem", "Landroid/content/res/Resources;", nul);
         }
-        if (tl_dvm_defines_class("husk/ContextImpl"))
+        if (tl_dvm_defines_class("husk/ContextImpl")) {
+            /* ContextImpl.app() makes sResources only while its cached context sApp is null: clearing sResources alone left
+             * the next game's activities with no Resources (Score! after Soccer: NullPointerException on newTheme). The
+             * context, assets and resources go together; the cached SharedPreferences (by name) are the old game's too. */
+            tl_jni_set_static_field("husk/ContextImpl", "sApp", "Lhusk/ContextImpl;", nul);
+            tl_jni_set_static_field("husk/ContextImpl", "sApplication", "Landroid/content/Context;", nul);
+            tl_jni_set_static_field("husk/ContextImpl", "sAssets", "Landroid/content/res/AssetManager;", nul);
             tl_jni_set_static_field("husk/ContextImpl", "sResources", "Landroid/content/res/Resources;", nul);
+            jvalue prefs = tl_jni_get_static("husk/ContextImpl", "sPrefs", "Ljava/util/HashMap;");
+            if (tl_jni_pending()) tl_jni_clear();
+            else if (prefs.l) tl_jni_call((jobj *)prefs.l, "clear", "()V", NULL);
+        }
         if (tl_jni_pending()) tl_jni_clear();
     }
     atomic_store(&A.ended, false);
