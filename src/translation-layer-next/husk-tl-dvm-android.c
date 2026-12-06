@@ -55,6 +55,40 @@ static jvalue I(int32_t i) { jvalue v; v.j = (uint32_t)i; return v; }
 static jvalue J(int64_t j) { jvalue v; v.j = j; return v; }
 static jvalue F(float f) { jvalue v; v.j = 0; v.f = f; return v; }
 
+/* Where the app's GL view sits in the window, in GL's terms: its left edge and how far its bottom edge is above the
+ * window's. On Android a SurfaceView has a surface of its own, so the app's glViewport(0, 0, w, h) is that view's corner;
+ * here every view draws into the one window surface, so a GL view the app laid out away from the corner (a game that
+ * centres a 5:3 view on a wider screen) needs its viewport moved there, or the picture sits off the place its touches
+ * are measured from. False when there is no GL view or it could not be asked. Call on the GL thread. */
+jobj *tl_jni_pending_object(void);   /* husk-tl-jni-internal.h */
+void tl_jni_set_pending(jobj *e);
+bool husk_javaapp_gl_origin(int *x, int *y_from_bottom)
+{
+    jobj *v = A.gl_view;
+    if (!v || A.cfg.height <= 0) return false;
+    jobj *was = tl_jni_pending_object();
+    if (was) tl_jni_clear();
+    bool ok = false;
+    jobj *arr = tl_jni_new_prim_array('I', 2);
+    if (arr) {
+        jvalue a[1] = { L(arr) };
+        tl_jni_call(v, "getLocationInWindow", "([I)V", a);
+        if (!tl_jni_pending()) {
+            jvalue h = tl_jni_call(v, "getHeight", "()I", NULL);
+            if (!tl_jni_pending() && h.i > 0) {
+                const int32_t *p = arr->arr.data;
+                *x = p[0];
+                *y_from_bottom = A.cfg.height - (p[1] + h.i);
+                ok = true;
+            }
+        }
+        tl_jni_clear();
+        tl_jni_unref(arr);
+    }
+    if (was) tl_jni_set_pending(was);
+    return ok;
+}
+
 /* ================================================================== GL helpers for the generated natives */
 
 void *gl_fn(const char *name) { return tl_egl_resolve(name); }
