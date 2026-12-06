@@ -35,6 +35,10 @@ void a32x_args_va(a32x_args *a, uint32_t ap);
 uint32_t a32x_arg32(a32x_args *a);
 uint64_t a32x_arg64(a32x_args *a);          /* a long long or a double: 8-aligned */
 
+/* What the game allocates through the bridge, summed and logged every 10 seconds (to find what a slow leak is made of). */
+enum { A32X_JSTRING, A32X_JARRAY, A32X_TEXUPLOAD, A32X_TEXGEN, A32X_TEXDEL, A32X_BUFDATA, A32X_NSTATS };
+void a32x_note(int what, uint64_t bytes);
+
 /* From husk-tl-arm32.c */
 uint32_t tl_a32_lookup(const char *name);   /* an export of a mapped library, or 0 */
 uint32_t tl_a32_sentinel(void);              /* the address a guest call returns to when it is done */
