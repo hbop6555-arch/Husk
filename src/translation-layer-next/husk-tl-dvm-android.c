@@ -594,6 +594,9 @@ typedef int32_t EGLint;
 #define EGL_NONE 0x3038
 
 static int64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
+/* libobjc: an autorelease pool around each frame of the render thread (see gl_main) */
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
 static int64_t cpu_ns(void) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 /* Where the render thread's time goes, logged every 5 s: queued events (touches), the app's onDrawFrame (wall clock and this
  * thread's CPU: the difference is sleeping or waiting on a lock), the swap, and the wait for the next tick. */
@@ -1000,6 +1003,10 @@ static void *gl_main(void *arg)
     int64_t next = now_ns();
     while (!atomic_load(&A.ended)) {
         if (atomic_load(&A.paused)) { usleep(20000); next = now_ns(); continue; }
+        /* ANGLE draws through Metal, which autoreleases objects every frame (command buffers, drawables, encoders). A
+         * pthread's implicit pool drains only when the thread ends, so without this each frame's stayed: Soccer
+         * Superstars lost ~1.6 GB in five minutes of play. */
+        void *frame_pool = objc_autoreleasePoolPush();
         bool drew = false;
         /* the app's renderer, once its GLSurfaceView is on screen */
         if (__atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE) && !app) {
@@ -1081,6 +1088,7 @@ static void *gl_main(void *arg)
         if (late > 100000000ll) next = now_ns();
         else if (late < 0) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); FT.idle += -late; }
         if (app) ft_report();
+        objc_autoreleasePoolPop(frame_pool);
     }
     return NULL;
 }
