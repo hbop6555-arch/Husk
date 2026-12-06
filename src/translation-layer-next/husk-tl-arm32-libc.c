@@ -2325,6 +2325,85 @@ static void x_bsd_signal(a32dyn_cpu *c, void *d) { c->r[0] = 0; }   /* SIG_DFL w
 static void x_sigprocmask(a32dyn_cpu *c, void *d) { if (c->r[2]) st32(c->r[2], 0); c->r[0] = 0; }
 F1(rintf, rintf) D1(rint, rint)
 static void x_isfinite(a32dyn_cpu *c, void *d) { c->r[0] = isfinite(D(c->r[0], c->r[1])) ? 1 : 0; }
+/* ---- for Football Heroes Online (libFootballHeroes.so + libc++_shared.so): math, integer helpers, text, C++ unwinding */
+D1(acosh, acosh) D1(asinh, asinh) D1(atanh, atanh) D1(cbrt, cbrt) D1(erf, erf) D1(erfc, erfc) D1(expm1, expm1)
+D1(lgamma, lgamma) D1(log1p, log1p) D1(logb, logb) D1(nearbyint, nearbyint) D1(tgamma, tgamma)
+D2(nextafter, nextafter) D2(remainder, remainder) F2(nextafterf, nextafterf)
+static void x_remquo(a32dyn_cpu *c, void *d)   /* remquo(double, double, int *) */
+{
+    int q = 0;
+    double r = remquo(D(c->r[0], c->r[1]), D(c->r[2], c->r[3]), &q);
+    uint32_t qp = ARG(c, 4);
+    if (qp) st32(qp, (uint32_t)q);
+    RD(c, r);
+}
+static void x_scalbn(a32dyn_cpu *c, void *d) { RD(c, scalbn(D(c->r[0], c->r[1]), (int)c->r[2])); }   /* scalbnl too: long double is double here */
+static void x_llrint(a32dyn_cpu *c, void *d) { R64(c, (uint64_t)llrint(D(c->r[0], c->r[1]))); }
+static void x_lrint(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)(int32_t)lrint(D(c->r[0], c->r[1])); }
+static void x_isnanf(a32dyn_cpu *c, void *d) { c->r[0] = isnan(F(c->r[0])) ? 1 : 0; }
+static void x___signbit(a32dyn_cpu *c, void *d) { c->r[0] = signbit(D(c->r[0], c->r[1])) ? 1 : 0; }
+static void x___fpclassifyd(a32dyn_cpu *c, void *d)   /* bionic's FP_* values, not Darwin's */
+{
+    switch (fpclassify(D(c->r[0], c->r[1]))) {
+    case FP_INFINITE: c->r[0] = 0x01; break;
+    case FP_NAN: c->r[0] = 0x02; break;
+    case FP_NORMAL: c->r[0] = 0x04; break;
+    case FP_SUBNORMAL: c->r[0] = 0x08; break;
+    default: c->r[0] = 0x10; break;   /* FP_ZERO */
+    }
+}
+static void x___modsi3(a32dyn_cpu *c, void *d) { int32_t a = (int32_t)c->r[0], b = (int32_t)c->r[1]; c->r[0] = b && !(b == -1 && a == INT32_MIN) ? (uint32_t)(a % b) : 0; }
+static void x___umodsi3(a32dyn_cpu *c, void *d) { c->r[0] = c->r[1] ? c->r[0] % c->r[1] : 0; }
+static void x___moddi3(a32dyn_cpu *c, void *d)
+{
+    int64_t a = (int64_t)(((uint64_t)c->r[1] << 32) | c->r[0]), b = (int64_t)(((uint64_t)c->r[3] << 32) | c->r[2]);
+    R64(c, b && !(b == -1 && a == INT64_MIN) ? (uint64_t)(a % b) : 0);
+}
+static void x___umoddi3(a32dyn_cpu *c, void *d)
+{
+    uint64_t a = ((uint64_t)c->r[1] << 32) | c->r[0], b = ((uint64_t)c->r[3] << 32) | c->r[2];
+    R64(c, b ? a % b : 0);
+}
+static void x_bcopy(a32dyn_cpu *c, void *d) { uint8_t *s = H(c->r[0]), *t = H(c->r[1]); if (s && t && c->r[2]) memmove(t, s, c->r[2]); }
+static void x_isblank(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] == ' ' || c->r[0] == '\t'; }
+static void x_fputwc(a32dyn_cpu *c, void *d)   /* a wide character to a stream, as UTF-8 */
+{
+    FILE *f = host_file(c->r[1]);
+    uint32_t w = c->r[0];
+    if (!f) { c->r[0] = 0xffffffffu; return; }
+    char b[4]; int n;
+    if (w < 0x80) { b[0] = (char)w; n = 1; }
+    else if (w < 0x800) { b[0] = (char)(0xC0 | (w >> 6)); b[1] = (char)(0x80 | (w & 0x3F)); n = 2; }
+    else if (w < 0x10000) { b[0] = (char)(0xE0 | (w >> 12)); b[1] = (char)(0x80 | ((w >> 6) & 0x3F)); b[2] = (char)(0x80 | (w & 0x3F)); n = 3; }
+    else { b[0] = (char)(0xF0 | (w >> 18)); b[1] = (char)(0x80 | ((w >> 12) & 0x3F)); b[2] = (char)(0x80 | ((w >> 6) & 0x3F)); b[3] = (char)(0x80 | (w & 0x3F)); n = 4; }
+    c->r[0] = fwrite(b, 1, (size_t)n, f) == (size_t)n ? w : 0xffffffffu;
+}
+static void x_vasprintf(a32dyn_cpu *c, void *d)   /* vasprintf(char **out, fmt, va_list) */
+{
+    a32x_args a; a32x_args_va(&a, c->r[2]);
+    sbuf s = { 0 };
+    a32_format(&s, S(c->r[1]), &a);
+    uint32_t p = gstrdup(s.b ? s.b : "");
+    st32(c->r[0], p);
+    c->r[0] = p ? (uint32_t)s.n : 0xffffffffu;
+    free(s.b);
+}
+static void x_inet_pton(a32dyn_cpu *c, void *d)   /* Linux AF_INET 2 / AF_INET6 10 */
+{
+    const char *s = S(c->r[1]);
+    uint8_t *o = H(c->r[2]);
+    int af = c->r[0] == 2 ? AF_INET : c->r[0] == 10 ? AF_INET6 : -1;
+    if (af < 0) { set_errno(EAFNOSUPPORT); c->r[0] = 0xffffffffu; return; }
+    c->r[0] = s && o ? (uint32_t)inet_pton(af, s, o) : 0;
+}
+static void x_gai_strerror(a32dyn_cpu *c, void *d) { (void)c->r[0]; c->r[0] = gconst("Name or service not known"); }
+static void x_dl_unwind_find_exidx(a32dyn_cpu *c, void *d)   /* dl_unwind_find_exidx(pc, int *count) */
+{
+    uint32_t n = 0, t = tl_a32_find_exidx(c->r[0], &n);
+    if (c->r[1]) st32(c->r[1], n);
+    c->r[0] = t;
+}
+
 static void x_memmem(a32dyn_cpu *c, void *d)
 {
     const uint8_t *h = H(c->r[0]), *n = H(c->r[2]);
@@ -2578,6 +2657,13 @@ EV_F(AMotionEvent_getX) EV_F(AMotionEvent_getY) EV_F(AMotionEvent_getRawX) EV_F(
 #undef EV_F
 static void x_AMotionEvent_getAxisValue(a32dyn_cpu *c, void *d) { float (*f)(void *, int32_t, size_t) = HOSTFN(float (*)(void *, int32_t, size_t), "AMotionEvent_getAxisValue"); void *e = HP(c->r[0]); c->r[0] = FB(f && e ? f(e, (int32_t)c->r[1], c->r[2]) : 0.0f); }
 static void x_AMotionEvent_getEventTime(a32dyn_cpu *c, void *d) { int64_t (*f)(void *) = HOSTFN(int64_t (*)(void *), "AMotionEvent_getEventTime"); void *e = HP(c->r[0]); R64(c, f && e ? (uint64_t)f(e) : 0); }
+static void x_AMotionEvent_getHistorySize(a32dyn_cpu *c, void *d) { size_t (*f)(void *) = HOSTFN(size_t (*)(void *), "AMotionEvent_getHistorySize"); void *e = HP(c->r[0]); c->r[0] = f && e ? (uint32_t)f(e) : 0; }
+static void x_AMotionEvent_getHistoricalAxisValue(a32dyn_cpu *c, void *d)
+{
+    float (*f)(void *, int32_t, size_t, size_t) = HOSTFN(float (*)(void *, int32_t, size_t, size_t), "AMotionEvent_getHistoricalAxisValue");
+    void *e = HP(c->r[0]);
+    c->r[0] = FB(f && e ? f(e, (int32_t)c->r[1], c->r[2], c->r[3]) : 0.0f);
+}
 
 static void x_AConfiguration_new(a32dyn_cpu *c, void *d) { void *(*f)(void) = HOSTFN(void *(*)(void), "AConfiguration_new"); c->r[0] = tl_a32_intern_host(f ? f() : NULL); }
 static void x_AConfiguration_delete(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AConfiguration_delete"); void *h = HP(c->r[0]); if (f && h) f(h); if (h) tl_a32_forget_host(c->r[0]); }
@@ -2696,6 +2782,15 @@ static const xent g_x[] = {
     { "gzeof", x_gzeof }, { "gzseek", x_gzseek }, { "gztell", x_gztell }, { "gzgets", x_gzgets },
     { "slCreateEngine", x_slCreateEngine },
     { "getauxval", x_getauxval }, { "bsd_signal", x_bsd_signal }, { "sigprocmask", x_sigprocmask }, { "rintf", x_rintf },
+    { "acosh", x_acosh }, { "asinh", x_asinh }, { "atanh", x_atanh }, { "cbrt", x_cbrt }, { "erf", x_erf }, { "erfc", x_erfc },
+    { "expm1", x_expm1 }, { "lgamma", x_lgamma }, { "log1p", x_log1p }, { "logb", x_logb }, { "nearbyint", x_nearbyint },
+    { "tgamma", x_tgamma }, { "nextafter", x_nextafter }, { "nextafterf", x_nextafterf }, { "remainder", x_remainder },
+    { "remquo", x_remquo }, { "scalbn", x_scalbn }, { "scalbnl", x_scalbn }, { "llrint", x_llrint }, { "lrint", x_lrint },
+    { "isnanf", x_isnanf }, { "__signbit", x___signbit }, { "__fpclassifyd", x___fpclassifyd }, { "__modsi3", x___modsi3 },
+    { "__umodsi3", x___umodsi3 }, { "__moddi3", x___moddi3 }, { "__umoddi3", x___umoddi3 }, { "bcopy", x_bcopy },
+    { "isblank", x_isblank }, { "fputwc", x_fputwc }, { "vasprintf", x_vasprintf }, { "inet_pton", x_inet_pton },
+    { "gai_strerror", x_gai_strerror }, { "dl_unwind_find_exidx", x_dl_unwind_find_exidx },
+    { "AMotionEvent_getHistorySize", x_AMotionEvent_getHistorySize }, { "AMotionEvent_getHistoricalAxisValue", x_AMotionEvent_getHistoricalAxisValue },
     { "rint", x_rint }, { "__isfinite", x_isfinite }, { "memmem", x_memmem }, { "gethostname", x_gethostname },
     { "chmod", x_chmod }, { "fchmod", x_fchmod }, { "fchown", x_ok }, { "ftruncate", x_ftruncate }, { "utimes", x_utimes },
     { "mremap", x_mremap }, { "mlock", x_ok }, { "munlock", x_ok }, { "fgetpos", x_fgetpos }, { "fsetpos", x_fsetpos },
