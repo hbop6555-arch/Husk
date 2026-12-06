@@ -1,0 +1,113 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * NativeActivity for 32-bit games in the Java app mode.
+ *
+ * Husk's framework NativeActivity is a do-nothing shell, so a game whose activity extends it (Football Heroes; every game
+ * built on the NDK's native_app_glue) ran its Java side and never started its native one: ANativeActivity_onCreate was
+ * never called and the screen stayed black after three frames. Here, once Activity.onCreate has run for an activity that
+ * is a NativeActivity -- the point where Android's NativeActivity.onCreate loads its native code -- the 32-bit library's
+ * ANativeActivity_onCreate is called with an ANativeActivity laid out in guest memory, and the lifecycle the glue waits
+ * for follows: onStart, onResume, the window, the input queue, focus. Touches reach the queue through tl_inq_touch.
+ */
+#define _DARWIN_C_SOURCE
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "husk-tl-arm32.h"
+#include "husk-tl-arm32-x.h"
+#include "husk-tl-bionic.h"
+#include "husk-tl-dvm-internal.h"
+#include "husk-tl-internal.h"
+#include "husk-tl-jni.h"
+
+void *tl_nwindow_get(void);
+uint32_t tl_a32_global_ref(jobj *o);   /* husk-tl-arm32.c: a handle that stays */
+
+/* ANativeActivityCallbacks: 16 function pointers; their byte offsets */
+enum { CB_START = 0, CB_RESUME = 4, CB_FOCUS = 24, CB_WINDOW_CREATED = 28, CB_WINDOW_RESIZED = 32, CB_QUEUE_CREATED = 44, CB_SIZE = 64 };
+/* ANativeActivity: callbacks vm env clazz internalDataPath externalDataPath sdkVersion instance assetManager obbPath */
+enum { NA_SIZE = 40 };
+
+static uint32_t gstr(const char *s)
+{
+    if (!s) s = "";
+    size_t n = strlen(s) + 1;
+    uint32_t p = a32x_malloc((uint32_t)n);
+    if (p) memcpy(tl_a32_host(p), s, n);
+    return p;
+}
+static void put32(uint32_t va, uint32_t v) { uint8_t *p = tl_a32_host(va); if (p) memcpy(p, &v, 4); }
+static uint32_t get32(uint32_t va) { uint32_t v = 0; uint8_t *p = tl_a32_host(va); if (p) memcpy(&v, p, 4); return v; }
+
+/* a String-returning chain of calls on the activity, or "" */
+static const char *java_path(jobj *self, const char *getter, const char *sig, bool null_arg)
+{
+    jvalue a; a.j = 0; a.l = NULL;
+    jvalue f = tl_jni_call(self, getter, sig, null_arg ? &a : NULL);
+    if (tl_jni_pending() || !f.l) { tl_jni_clear(); return ""; }
+    jvalue s = tl_jni_call(f.l, "getAbsolutePath", "()Ljava/lang/String;", NULL);
+    if (tl_jni_pending() || !s.l) { tl_jni_clear(); return ""; }
+    const char *t = tl_jni_string(s.l);
+    return t ? t : "";
+}
+
+static void call_cb(uint32_t cbs, int off, uint32_t act, uint32_t arg)
+{
+    uint32_t fn = get32(cbs + (uint32_t)off);
+    if (fn) tl_a32_call(fn, act, arg, 0, 0);
+}
+
+static void after_activity_create(jobj *self, const jvalue *args)
+{
+    (void)args;
+    static atomic_bool started;
+    if (!self || atomic_load(&started)) return;
+    tl_jclass *na = tl_jni_class("android/app/NativeActivity");
+    if (!na || !dvm_instance_of(self, na)) return;
+    uint32_t entry = tl_a32_lookup("ANativeActivity_onCreate");
+    if (!entry) { tl_log_line("na32: a NativeActivity, but no loaded 32-bit library exports ANativeActivity_onCreate"); return; }
+    if (atomic_exchange(&started, true)) return;
+
+    jvalue pk = tl_jni_call(self, "getPackageName", "()Ljava/lang/String;", NULL);
+    if (tl_jni_pending()) tl_jni_clear();
+    const char *pkg = pk.l && tl_jni_string(pk.l) ? tl_jni_string(pk.l) : "app";
+    char obb[300]; snprintf(obb, sizeof(obb), "/sdcard/Android/obb/%s", pkg);
+
+    uint32_t cbs = a32x_malloc(CB_SIZE), act = a32x_malloc(NA_SIZE);
+    if (!cbs || !act) { tl_log_line("na32: no guest memory for the activity"); return; }
+    memset(tl_a32_host(cbs), 0, CB_SIZE);
+    memset(tl_a32_host(act), 0, NA_SIZE);
+    void *(*from_java)(void *, void *) = tl_bionic_find("AAssetManager_fromJava");
+    put32(act + 0, cbs);
+    put32(act + 4, tl_a32_vm_va());
+    put32(act + 8, tl_a32_env_va());
+    put32(act + 12, tl_a32_global_ref(self));
+    put32(act + 16, gstr(java_path(self, "getFilesDir", "()Ljava/io/File;", false)));
+    put32(act + 20, gstr(java_path(self, "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;", true)));
+    put32(act + 24, 19);
+    put32(act + 32, tl_a32_intern_host(from_java ? from_java(tl_jni_env(), NULL) : NULL));
+    put32(act + 36, gstr(obb));
+
+    tl_log_line("na32: ANativeActivity_onCreate at %#x for %s", entry, pkg);
+    tl_a32_call(entry, act, 0, 0, 0);
+    if (tl_jni_pending()) { tl_log_line("na32: a Java exception is pending after onCreate"); tl_jni_clear(); }
+
+    static int queue_token;
+    uint32_t window = tl_a32_intern_host(tl_nwindow_get()), queue = tl_a32_intern_host(&queue_token);
+    call_cb(cbs, CB_START, act, 0);
+    call_cb(cbs, CB_RESUME, act, 0);
+    call_cb(cbs, CB_WINDOW_CREATED, act, window);
+    call_cb(cbs, CB_WINDOW_RESIZED, act, window);
+    call_cb(cbs, CB_QUEUE_CREATED, act, queue);
+    call_cb(cbs, CB_FOCUS, act, 1);
+    tl_log_line("na32: lifecycle delivered (start, resume, window, input queue, focus)");
+}
+
+/* Run after a Java method returns (husk-tl-dvm.c): only Activity.onCreate(Bundle), for the above. */
+dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
+{
+    if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
+    return NULL;
+}
