@@ -55,6 +55,7 @@ typedef struct {
     double pos; int16_t prev[2];                    /* resampling: where between the last input frame and the next */
     uint64_t consumed;                              /* output frames mixed */
     uint64_t written_in;                            /* input frames written */
+    unsigned gen;                                   /* bumped each time the slot is opened or reset: ids carry it */
 } stream;
 
 typedef struct { int16_t *pcm; int frames, channels, rate; bool used; } sample;
@@ -145,24 +146,49 @@ static int stream_open(int rate, int channels)
     if (id >= 0) {
         stream *s = &M.s[id];
         int16_t *ring = s->ring ? s->ring : malloc(RING * 2 * sizeof(int16_t));
+        unsigned gen = (s->gen + 1) & 0xFFFFF;
         memset(s, 0, sizeof(*s));
         s->ring = ring; s->used = true; s->rate = rate > 0 ? rate : OUT_RATE; s->channels = channels == 1 ? 1 : 2; s->l = s->r = 1.0f;
+        s->gen = gen;
+        id += (int)gen * MAX_STREAMS;   /* the id names this opening of the slot, so an old one never reaches a new stream */
     }
     pthread_mutex_unlock(&M.mu);
     return id;
+}
+/* the slot an id names, while that opening of it is still open; -1 otherwise */
+static int stream_slot(int id)
+{
+    if (id < 0) return -1;
+    int k = id % MAX_STREAMS;
+    return M.s[k].used && M.s[k].gen == (unsigned)(id / MAX_STREAMS) ? k : -1;
+}
+/* Another app takes over the session (Husk's in-process switch): the old one's Java threads go on running -- a
+ * MediaPlayer's feeder kept writing its music into the mixer after Soccer gave way to Score! -- so every stream, voice
+ * and sample ends here, and the old ids no longer name anything. */
+void tl_audio_reset(void);
+void tl_audio_reset(void)
+{
+    pthread_mutex_lock(&M.mu);
+    for (int i = 0; i < MAX_STREAMS; i++) { M.s[i].used = M.s[i].playing = false; M.s[i].count = 0; M.s[i].gen = (M.s[i].gen + 1) & 0xFFFFF; }
+    for (int i = 0; i < MAX_VOICES; i++) M.v[i].used = false;
+    for (int i = 0; i < MAX_SAMPLES; i++) if (M.smp[i].used) { free(M.smp[i].pcm); M.smp[i].pcm = NULL; M.smp[i].used = false; M.smp[i].frames = 0; }
+    pthread_cond_broadcast(&M.room);
+    pthread_mutex_unlock(&M.mu);
 }
 
 /* Write interleaved frames (16-bit), converting to the mixer's rate and stereo. Blocks while the ring is full when asked. */
 static int stream_write(int id, const int16_t *in, int frames, bool blocking)
 {
-    if (id < 0 || id >= MAX_STREAMS || frames <= 0) return 0;
+    if (frames <= 0) return 0;
     pthread_mutex_lock(&M.mu);
-    stream *s = &M.s[id];
-    if (!s->used) { pthread_mutex_unlock(&M.mu); return 0; }
+    int k = stream_slot(id);
+    if (k < 0) { pthread_mutex_unlock(&M.mu); usleep(20000); return 0; }   /* closed or reset: don't let a feeder spin */
+    stream *s = &M.s[k];
+    const unsigned gen = s->gen;
     double step = (double)s->rate / OUT_RATE;
     int done = 0;
     while (done < frames) {
-        while (s->used && s->count >= RING - 1) {
+        while (s->used && s->gen == gen && s->count >= RING - 1) {
             if (!blocking) goto out;
             if (!s->playing) {
                 /* a paused track that is full: Android's write blocks; wait (the app plays or flushes it from another thread) */
@@ -170,7 +196,7 @@ static int stream_write(int id, const int16_t *in, int frames, bool blocking)
                 pthread_cond_timedwait(&M.room, &M.mu, &ts);
             } else pthread_cond_wait(&M.room, &M.mu);
         }
-        if (!s->used) break;
+        if (!s->used || s->gen != gen) break;
         /* produce output frames while there is input: linear interpolation between prev and the current input frame */
         while (done < frames && s->count < RING - 1) {
             const int16_t *cur = &in[(size_t)done * (size_t)s->channels];
@@ -272,14 +298,16 @@ static void dec_close(decoder *d)
 #define NAT(fn) static bool fn(jobj *self, const jvalue *a, jvalue *ret)
 static jvalue I(int32_t i) { jvalue v; v.j = (uint32_t)i; return v; }
 static jvalue J(int64_t j) { jvalue v; v.j = j; return v; }
-static stream *S(int id) { return id >= 0 && id < MAX_STREAMS && M.s[id].used ? &M.s[id] : NULL; }
+static stream *S(int id) { int k = stream_slot(id); return k >= 0 ? &M.s[k] : NULL; }
+/* for writes: a closed or reset id (an old app's feeder thread) waits a little instead of spinning */
+static stream *SW(int id) { stream *s = S(id); if (!s) usleep(20000); return s; }
 
 NAT(A_trackOpen) { (void)self; *ret = I(stream_open(a[0].i, a[1].i)); return true; }
 NAT(A_trackWrite)
 {
     (void)self;
     jobj *arr = a[1].l; int off = a[2].i, n = a[3].i;
-    stream *s = S(a[0].i);
+    stream *s = SW(a[0].i);
     if (!s || !arr || off < 0 || n <= 0 || (uint32_t)(off + n) > arr->arr.len) { *ret = I(0); return true; }
     int ch = s->channels;
     int w = stream_write(a[0].i, (const int16_t *)arr->arr.data + off, n / ch, a[4].z);
@@ -290,7 +318,7 @@ NAT(A_trackWriteBytes)
 {
     (void)self;
     jobj *arr = a[1].l; int off = a[2].i, n = a[3].i, fmt = a[4].i;
-    stream *s = S(a[0].i);
+    stream *s = SW(a[0].i);
     if (!s || !arr || off < 0 || n <= 0 || (uint32_t)(off + n) > arr->arr.len) { *ret = I(0); return true; }
     const uint8_t *src = (const uint8_t *)arr->arr.data + off;
     int ch = s->channels, w;
@@ -312,7 +340,7 @@ NAT(A_trackWriteFloat)
 {
     (void)self;
     jobj *arr = a[1].l; int off = a[2].i, n = a[3].i;
-    stream *s = S(a[0].i);
+    stream *s = SW(a[0].i);
     if (!s || !arr || off < 0 || n <= 0 || (uint32_t)(off + n) > arr->arr.len) { *ret = I(0); return true; }
     const float *f = (const float *)arr->arr.data + off;
     int16_t *tmp = malloc((size_t)n * 2);
