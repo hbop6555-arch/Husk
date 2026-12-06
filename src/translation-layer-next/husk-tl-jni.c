@@ -459,7 +459,15 @@ void tl_jni_throw(const char *cls, const char *msg)
     jvalue v; v.l = tl_jni_new_string(msg ? msg : "");
     tl_jni_set_field(e, "detailMessage", "Ljava/lang/String;", v);
     t_pending = e;
-    tl_log_line("jni: throwing %s: %s", cls, msg ? msg : "");
+    /* the same exception over and over (an ad SDK's socket read loop times out ~7 times a second) floods the log:
+     * log the first few of each kind, then every 500th */
+    static struct { char cls[64]; atomic_uint n; } seen[16];
+    static atomic_uint nseen;
+    unsigned k = 0, cnt = 0, lim = atomic_load(&nseen) < 16 ? atomic_load(&nseen) : 16;
+    for (k = 0; k < lim; k++) if (!strncmp(seen[k].cls, cls, sizeof(seen[k].cls) - 1)) break;
+    if (k == lim && lim < 16) { k = atomic_fetch_add(&nseen, 1); if (k < 16) snprintf(seen[k].cls, sizeof(seen[k].cls), "%s", cls); }
+    if (k < 16) cnt = atomic_fetch_add(&seen[k].n, 1);
+    if (cnt < 5 || cnt % 500 == 0) tl_log_line("jni: throwing %s: %s%s", cls, msg ? msg : "", cnt == 4 ? " (now logged every 500th)" : "");
 }
 bool tl_jni_pending(void) { return t_pending != NULL; }
 jobj *tl_jni_pending_object(void) { return t_pending; }
