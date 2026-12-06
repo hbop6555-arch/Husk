@@ -20,6 +20,9 @@ typedef struct dvm_field dvm_field;
 /* A native method ART implements itself: params in declaration order (wide values one jvalue each), self NULL for static.
  * Returns false when it threw (the exception is pending). */
 typedef bool (*dvm_native_fn)(jobj *self, const jvalue *args, jvalue *ret);
+/* Run after a method returned normally (it does not change what the method did or returns). */
+typedef void (*dvm_post_fn)(jobj *self, const jvalue *args);
+dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig);   /* husk-tl-arm32-na.c */
 
 struct dvm_dex {
     const uint8_t *b;
@@ -58,6 +61,7 @@ struct dvm_method {
     int vidx;                       /* vtable slot, or -1 */
     int nparams;
     dvm_native_fn intrinsic;        /* an ART-internal native, or NULL */
+    dvm_post_fn post;               /* run after the method returns, or NULL */
     void *jni;                      /* a JNI native's address, once found */
     bool jni_looked;
     unsigned jni_gen;               /* tl_jni_natives_generation() when jni was looked up */
