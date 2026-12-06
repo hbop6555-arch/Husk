@@ -1920,6 +1920,19 @@ static void gl_call(a32dyn_cpu *c, void *data)
     default: break;
     }
 }
+/* glViewport and glScissor: moved to where the app's GL view sits in the window (husk-tl-dvm-android.c) */
+bool husk_javaapp_gl_origin(int *x, int *y_from_bottom);
+static void gl_at_view(a32dyn_cpu *c, void *data)
+{
+    int ox = 0, oy = 0;
+    if (husk_javaapp_gl_origin(&ox, &oy) && (ox || oy)) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1)) tl_log_line("a32: the game's GL view sits at +%d,+%d in the window; its viewport is moved there", ox, oy);
+        c->r[0] += (uint32_t)ox;
+        c->r[1] += (uint32_t)oy;
+    }
+    gl_call(c, data);
+}
 static glent g_bindbuf = { "glBindBuffer", "vii", NULL, false };
 static void gl_bind_buffer(a32dyn_cpu *c, void *data)
 {
@@ -2164,8 +2177,9 @@ a32x_fn a32x_find(const char *name, void **data)
     if (!strcmp(name, "glBindBuffer")) { if (data) *data = &g_bindbuf; return gl_bind_buffer; }
     if (!strcmp(name, "glShaderSource")) { if (data) *data = &g_shadersrc; return gl_shader_source; }
     if (!strncmp(name, "gl", 2)) {
+        bool at_view = !strcmp(name, "glViewport") || !strcmp(name, "glScissor");
         for (size_t i = 0; i < sizeof(g_gl) / sizeof(g_gl[0]); i++)
-            if (!strcmp(g_gl[i].name, name)) { if (data) *data = &g_gl[i]; return gl_call; }
+            if (!strcmp(g_gl[i].name, name)) { if (data) *data = &g_gl[i]; return at_view ? gl_at_view : gl_call; }
         return NULL;
     }
     for (size_t i = 0; i < sizeof(g_x) / sizeof(g_x[0]); i++)
