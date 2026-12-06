@@ -25,7 +25,7 @@ jobs:
           sudo xcode-select -s "$X"
           xcodebuild -version
           df -h /
-          brew install meson ninja pkg-config xcodegen qemu
+          brew install meson ninja pkg-config xcodegen qemu boost cmake
           rustup target add aarch64-apple-ios
           for P in $(brew --prefix)/bin/python3 /usr/bin/python3 python3; do
             "$P" -m pip install --break-system-packages pyyaml mako packaging || "$P" -m pip install pyyaml mako packaging || true
@@ -63,6 +63,8 @@ jobs:
           # android-system (fonts, CA certs) also comes from the developer's LineageOS image: copy it into the app before signing
           perl -0pi -e 's#(\[ -d "\$APP" \] \|\| \{)#rsync -a /tmp/official/Payload/Husk.app/android-system/ "\$APP/android-system/"\necho "==> android-system: \$(find "\$APP/android-system" -type f | wc -l) files"\n$1#' scripts/package_ipa.sh
           grep -n 'android-system' scripts/package_ipa.sh
+          # Dynarmic, the 32-bit CPU (cached with the other dependencies once built)
+          [ -f build/ios-arm64/lib/libdynarmic.a ] || bash scripts/build_dynarmic_ios.sh 2>&1 | tee build/dynarmic.log
           ./scripts/ci_build.sh build/Husk.ipa 2>&1 | tee build/ci.log
       - name: Save built dependencies
         if: always()
@@ -82,6 +84,7 @@ jobs:
             build/Husk.ipa
             build/Husk.tipa
             build/ci.log
+            build/dynarmic.log
             build/logs
             third_party/gpu/virgl/_build/meson-logs/meson-log.txt
             /tmp/husk_ipa/build.log
