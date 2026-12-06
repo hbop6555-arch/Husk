@@ -37,6 +37,9 @@ bool a32dyn_ready(void);
  * at all (no JIT memory), and the caller should use the interpreter. */
 bool a32dyn_run(a32dyn_cpu *cpu);
 
+/* The guest space now holds another game: every Jit drops what it compiled before it runs again. */
+void a32dyn_new_session(void);
+
 #ifdef __cplusplus
 }
 #endif
