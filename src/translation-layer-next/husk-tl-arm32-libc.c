@@ -1037,7 +1037,7 @@ static void x_closedir(a32dyn_cpu *c, void *d)
  * unmaps it after loading, and page-aligned memory (tl_a32_alloc) is never given back, so the 256 MiB would run out.
  * Anonymous mappings stay page-aligned (an allocator may count on that) and are kept. */
 #define MAX_FMAPS 4096
-static uint32_t g_fmaps[MAX_FMAPS];
+static uint32_t g_fmaps[MAX_FMAPS], g_fmap_len[MAX_FMAPS];
 static pthread_mutex_t g_fmaps_lk = PTHREAD_MUTEX_INITIALIZER;
 static void x_mmap(a32dyn_cpu *c, void *d)
 {
@@ -1055,20 +1055,51 @@ static void x_mmap(a32dyn_cpu *c, void *d)
             if (atomic_fetch_add(&said, 1) < 8) tl_log_line("a32: mmap of fd %d at %u (%u bytes): read failed (%s)", fd, off, len, strerror(errno));
         }
         pthread_mutex_lock(&g_fmaps_lk);
-        for (int i = 0; i < MAX_FMAPS; i++) if (!g_fmaps[i]) { g_fmaps[i] = p; break; }
+        for (int i = 0; i < MAX_FMAPS; i++) if (!g_fmaps[i]) { g_fmaps[i] = p; g_fmap_len[i] = len; break; }
         pthread_mutex_unlock(&g_fmaps_lk);
     }
     c->r[0] = p;
 }
-static bool fmap_take(uint32_t va)   /* va is a file mapping of ours: forget it, and say so */
+/* va..va+len unmaps one of our file mappings whole: forget it and give its size. Part of one (Android keeps the rest
+ * mapped) is not taken: freeing the whole block then let the heap hand out memory the game was still reading. */
+static uint32_t fmap_take(uint32_t va, uint32_t len)
 {
-    bool ours = false;
+    uint32_t got = 0;
     pthread_mutex_lock(&g_fmaps_lk);
-    for (int i = 0; va && i < MAX_FMAPS; i++) if (g_fmaps[i] == va) { g_fmaps[i] = 0; ours = true; break; }
+    for (int i = 0; va && i < MAX_FMAPS; i++) {
+        uint32_t b = g_fmaps[i], n = g_fmap_len[i];
+        if (!b || va < b || va >= b + (n ? n : 1)) continue;
+        if (va == b && len >= n) { g_fmaps[i] = 0; got = n ? n : 1; }
+        else {
+            static atomic_int said;
+            if (atomic_fetch_add(&said, 1) < 8)
+                tl_log_line("a32: munmap(0x%x, %u) is part of the file mapping 0x%x (%u bytes): kept", va, len, b, n);
+        }
+        break;
+    }
     pthread_mutex_unlock(&g_fmaps_lk);
-    return ours;
+    return got;
 }
-static void x_munmap(a32dyn_cpu *c, void *d) { if (fmap_take(c->r[0])) a32x_free(c->r[0]); c->r[0] = 0; }
+/* Unmapped file mappings wait (filled with 0xa5) before the heap may reuse them, up to 64 MiB: reads after munmap
+ * show as 0xa5a5a5a5 instead of another object's data (Score!'s font crash calls through a vtable that holds text). */
+#define FMAP_QUAR 512
+static uint32_t g_quar[FMAP_QUAR], g_quar_len[FMAP_QUAR], g_quar_head, g_quar_n, g_quar_bytes;
+static void x_munmap(a32dyn_cpu *c, void *d)
+{
+    uint32_t va = c->r[0], n = fmap_take(va, c->r[1]);
+    c->r[0] = 0;
+    if (!n) return;
+    memset(H(va), 0xa5, n);
+    uint32_t drop[FMAP_QUAR]; int nd = 0;
+    pthread_mutex_lock(&g_fmaps_lk);
+    while (g_quar_n && (g_quar_n == FMAP_QUAR || g_quar_bytes + n > (64u << 20))) {
+        uint32_t k = (g_quar_head + FMAP_QUAR - g_quar_n) % FMAP_QUAR;
+        drop[nd++] = g_quar[k]; g_quar_bytes -= g_quar_len[k]; g_quar_n--;
+    }
+    g_quar[g_quar_head] = va; g_quar_len[g_quar_head] = n; g_quar_head = (g_quar_head + 1) % FMAP_QUAR; g_quar_n++; g_quar_bytes += n;
+    pthread_mutex_unlock(&g_fmaps_lk);
+    for (int i = 0; i < nd; i++) a32x_free(drop[i]);
+}
 
 /* ------------------------------------------------------------------ math (soft-float: floats in r0.., doubles in r0:r1, r2:r3) */
 
