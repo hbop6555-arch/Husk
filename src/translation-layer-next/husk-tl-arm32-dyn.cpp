@@ -1,0 +1,257 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * The 32-bit translation layer's CPU on Dynarmic (azahar-emu/dynarmic, 0BSD), an ARM32 JIT:
+ * A32, Thumb-2, VFP and NEON, compiled to arm64 in Husk's JIT region.
+ *
+ * Imports and the return sentinel are ARM svc instructions the loader writes into their
+ * slots (husk-tl-arm32.c), so a call to an import traps to CallSVC here and is served by the
+ * same do_import the interpreter uses. Guest memory is one flat block, mapped into Dynarmic's
+ * page table so loads and stores are inline.
+ *
+ * Dynarmic's Run() is not reentrant, and an import can call back into guest code (a JNI call
+ * into Java that calls a native method, pthread_once, a sort comparator), so each host thread
+ * keeps one Jit per call depth. Each Jit has its own code cache taken from the JIT region.
+ */
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+#include <dynarmic/interface/A32/a32.h>
+#include <dynarmic/interface/A32/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+
+#include "husk-tl-arm32-dyn.h"
+
+extern "C" {
+#include "husk-tl-xmem.h"
+void tl_log_line(const char *fmt, ...);
+}
+
+using namespace Dynarmic;
+
+/* ------------------------------------------------------------------ code memory (oaknut, HUSK_XMEM) */
+
+static std::mutex g_xmem_lock;
+
+extern "C" bool husk_dynarmic_code_alloc(std::size_t size, std::uint32_t **rx, std::uint32_t **rw)
+{
+    std::lock_guard<std::mutex> lk(g_xmem_lock);
+    char err[200] = {0};
+    if (!tl_xmem_open((size_t)512 << 20, err, sizeof(err))) {
+        tl_log_line("a32dyn: no JIT memory: %s", err);
+        return false;
+    }
+    uint8_t *x = nullptr, *w = nullptr;
+    if (!tl_xmem_alloc(size, &x, &w)) {
+        tl_log_line("a32dyn: JIT region full (wanted %zu KiB; %zu of %zu MiB used)", size >> 10,
+                    tl_xmem_used() >> 20, tl_xmem_size() >> 20);
+        return false;
+    }
+    *rx = reinterpret_cast<std::uint32_t *>(x);
+    *rw = reinterpret_cast<std::uint32_t *>(w);
+    return true;
+}
+
+extern "C" void husk_dynarmic_code_flush(const void *rx, std::size_t size)
+{
+    tl_xmem_flush(rx, size);
+}
+
+/* ------------------------------------------------------------------ state */
+
+namespace {
+
+constexpr std::size_t kMaxJits = 64;
+constexpr std::size_t kCodeCache = (std::size_t)24 << 20;
+constexpr std::uint32_t kPage = 4096;
+
+using PageTable = std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>;
+
+std::uint8_t *g_mem;
+std::uint32_t g_size;
+a32dyn_svc_fn g_svc;
+PageTable *g_pt;
+ExclusiveMonitor *g_monitor;
+std::atomic<std::size_t> g_next_id{0};
+std::atomic<bool> g_broken{false};
+std::once_flag g_once;
+
+struct Env final : A32::UserCallbacks {
+    std::unique_ptr<A32::Jit> jit;
+    a32dyn_cpu *cpu = nullptr;
+    bool done = false;
+    int warned = 0;
+
+    std::uint8_t *at(std::uint32_t a, std::uint32_t n)
+    {
+        return (std::uint64_t)a + n <= g_size ? g_mem + a : nullptr;
+    }
+    void bad(const char *what, std::uint32_t a)
+    {
+        if (warned++ < 8)
+            tl_log_line("a32dyn: %s of unmapped %#x (pc %#x)", what, a, jit ? jit->Regs()[15] : 0u);
+    }
+    template <class T> T rd(std::uint32_t a)
+    {
+        T v{};
+        if (std::uint8_t *q = at(a, sizeof(T))) std::memcpy(&v, q, sizeof(T));
+        else bad("read", a);
+        return v;
+    }
+    template <class T> void wr(std::uint32_t a, T v)
+    {
+        if (std::uint8_t *q = at(a, sizeof(T))) std::memcpy(q, &v, sizeof(T));
+        else bad("write", a);
+    }
+    template <class T> bool cas(std::uint32_t a, T v, T expected)
+    {
+        std::uint8_t *q = at(a, sizeof(T));
+        if (!q) { bad("exclusive write", a); return false; }
+        return __atomic_compare_exchange_n(reinterpret_cast<T *>(q), &expected, v, false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    void stop()
+    {
+        done = true;
+        jit->HaltExecution(HaltReason::UserDefined1);
+    }
+
+    std::optional<std::uint32_t> MemoryReadCode(A32::VAddr a) override
+    {
+        std::uint8_t *q = at(a, 4);
+        if (!q) { bad("instruction fetch", a); return std::nullopt; }
+        std::uint32_t v;
+        std::memcpy(&v, q, 4);
+        return v;
+    }
+    std::uint8_t MemoryRead8(A32::VAddr a) override { return rd<std::uint8_t>(a); }
+    std::uint16_t MemoryRead16(A32::VAddr a) override { return rd<std::uint16_t>(a); }
+    std::uint32_t MemoryRead32(A32::VAddr a) override { return rd<std::uint32_t>(a); }
+    std::uint64_t MemoryRead64(A32::VAddr a) override { return rd<std::uint64_t>(a); }
+    void MemoryWrite8(A32::VAddr a, std::uint8_t v) override { wr(a, v); }
+    void MemoryWrite16(A32::VAddr a, std::uint16_t v) override { wr(a, v); }
+    void MemoryWrite32(A32::VAddr a, std::uint32_t v) override { wr(a, v); }
+    void MemoryWrite64(A32::VAddr a, std::uint64_t v) override { wr(a, v); }
+    bool MemoryWriteExclusive8(A32::VAddr a, std::uint8_t v, std::uint8_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive16(A32::VAddr a, std::uint16_t v, std::uint16_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive32(A32::VAddr a, std::uint32_t v, std::uint32_t e) override { return cas(a, v, e); }
+    bool MemoryWriteExclusive64(A32::VAddr a, std::uint64_t v, std::uint64_t e) override { return cas(a, v, e); }
+
+    void InterpreterFallback(A32::VAddr pc, std::size_t n) override
+    {
+        tl_log_line("a32dyn: Dynarmic cannot translate %zu instruction(s) at %#x", n, pc);
+        stop();
+    }
+
+    void CallSVC(std::uint32_t swi) override
+    {
+        auto &R = jit->Regs();
+        for (int i = 0; i < 16; i++) cpu->r[i] = R[i];
+        cpu->cpsr = jit->Cpsr();
+        bool end = g_svc ? g_svc(swi) : true;
+        for (int i = 0; i < 15; i++) R[i] = cpu->r[i];
+        if (end) stop();
+    }
+
+    void ExceptionRaised(A32::VAddr pc, A32::Exception e) override
+    {
+        tl_log_line("a32dyn: guest exception %d at %#x (lr %#x)", (int)e, pc, jit->Regs()[14]);
+        stop();
+    }
+
+    void AddTicks(std::uint64_t) override {}
+    std::uint64_t GetTicksRemaining() override { return 0x7fffffff; }
+};
+
+thread_local std::vector<std::unique_ptr<Env>> t_pool;
+thread_local std::size_t t_depth;
+
+Env *env_for_depth(std::size_t depth)
+{
+    while (t_pool.size() <= depth) {
+        std::size_t id = g_next_id.fetch_add(1);
+        if (id >= kMaxJits) {
+            tl_log_line("a32dyn: more than %zu guest call stacks at once", kMaxJits);
+            return nullptr;
+        }
+        auto e = std::make_unique<Env>();
+        A32::UserConfig conf;
+        conf.callbacks = e.get();
+        conf.processor_id = id;
+        conf.global_monitor = g_monitor;
+        conf.page_table = g_pt;
+        conf.arch_version = A32::ArchVersion::v7;
+        conf.define_unpredictable_behaviour = true;
+        conf.enable_cycle_counting = false;
+        conf.code_cache_size = kCodeCache;
+        try {
+            e->jit = std::make_unique<A32::Jit>(conf);
+        } catch (...) {
+            tl_log_line("a32dyn: could not create a Jit (no JIT memory?)");
+            g_broken = true;
+            return nullptr;
+        }
+        tl_log_line("a32dyn: Jit %zu ready (thread depth %zu)", id, t_pool.size());
+        t_pool.push_back(std::move(e));
+    }
+    return t_pool[depth].get();
+}
+
+}  // namespace
+
+/* ------------------------------------------------------------------ C API */
+
+extern "C" void a32dyn_init(std::uint8_t *mem, std::uint32_t size, a32dyn_svc_fn svc)
+{
+    std::call_once(g_once, [&] {
+        g_mem = mem;
+        g_size = size;
+        g_svc = svc;
+        g_pt = new PageTable{};
+        for (std::uint32_t p = 0; p < size / kPage; p++) (*g_pt)[p] = mem + (std::size_t)p * kPage;
+        g_monitor = new ExclusiveMonitor(kMaxJits);
+        tl_log_line("a32dyn: Dynarmic for 32-bit code, guest memory %u MiB", size >> 20);
+    });
+}
+
+extern "C" bool a32dyn_ready(void)
+{
+    return g_mem && !g_broken;
+}
+
+extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
+{
+    if (!a32dyn_ready()) return false;
+    Env *e = env_for_depth(t_depth);
+    if (!e) return false;
+
+    auto &R = e->jit->Regs();
+    for (int i = 0; i < 16; i++) R[i] = cpu->r[i];
+    R[15] &= ~1u;
+    e->jit->SetCpsr((cpu->cpsr & 0xF0000020u) | 0x10u); /* user mode; NZCV and T from the caller */
+    e->jit->SetFpscr(cpu->fpscr);
+    e->cpu = cpu;
+    e->done = false;
+    e->jit->ClearHalt(HaltReason::UserDefined1);
+
+    t_depth++;
+    for (;;) {
+        HaltReason hr = e->jit->Run();
+        if (e->done) break;
+        if ((std::uint32_t)hr & (std::uint32_t)HaltReason::CacheInvalidation) continue;
+        tl_log_line("a32dyn: guest stopped (reason %#x) at pc %#x", (unsigned)hr, R[15]);
+        break;
+    }
+    t_depth--;
+
+    for (int i = 0; i < 16; i++) cpu->r[i] = R[i];
+    cpu->cpsr = e->jit->Cpsr();
+    cpu->fpscr = e->jit->Fpscr();
+    e->cpu = nullptr;
+    return true;
+}
