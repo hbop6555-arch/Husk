@@ -272,6 +272,8 @@ void tl_a32_reset(void)
     memset(Hptr, 0, sizeof(Hptr));
     memset(&CPU, 0, sizeof(CPU));
     Gunk = 0; ITn = 0;
+    a32dyn_new_session();   /* no Jit runs the old game's compiled code */
+    { void tl_a32_na_reset(void); tl_a32_na_reset(); }
 }
 
 bool tl_a32_is_elf(const uint8_t *f, size_t n)
@@ -606,55 +608,102 @@ static uint32_t wrap_asset_len(uint32_t ast, uint32_t a, uint32_t b, uint32_t c)
     void *h = tl_a32_hostptr(ast);
     return ln && h ? (uint32_t)ln(h) : 0;
 }
+/* EGL for 32-bit code: displays, configs, surfaces and contexts are host pointers, so the guest holds them as
+ * handles (tl_a32_intern_host gives the same handle for the same pointer, so eglGetCurrent* round-trips). Every
+ * call a NativeActivity game makes is translated; one not listed here gets its handle arguments passed through
+ * as 0 rather than as garbage. */
+#define EH(v) tl_a32_hostptr(v)
+static void *resolve_imp(const char *name);
+static uint32_t egl_guest_string(const char *s)
+{
+    static struct { const char *h; uint32_t g; } cache[16];
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    if (!s) return 0;
+    uint32_t g = 0;
+    pthread_mutex_lock(&lk);
+    for (int i = 0; i < 16; i++) if (cache[i].h == s) { g = cache[i].g; break; }
+    if (!g) {
+        size_t n = strlen(s) + 1;
+        g = tl_a32_alloc((uint32_t)n);
+        if (g) {
+            memcpy(host(g), s, n);
+            for (int i = 0; i < 16; i++) if (!cache[i].h) { cache[i].h = s; cache[i].g = g; break; }
+        }
+    }
+    pthread_mutex_unlock(&lk);
+    return g;
+}
+static uint32_t egl_configs_out(void **cfg, int n, uint32_t out, int size)
+{
+    uint32_t *o = (uint32_t *)host(out);
+    if (!o) return (uint32_t)n;
+    int k = n < size ? n : size;
+    for (int i = 0; i < k; i++) o[i] = tl_a32_intern_host(cfg[i]);
+    return (uint32_t)k;
+}
 static uint32_t wrap_egl(const char *name, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
     void *fn = tl_egl_resolve(name);
     if (!fn) fn = tl_bionic_find(name);
     if (!fn) { tl_log_line("a32: egl %s missing", name); return 0; }
-    if (!strcmp(name, "eglGetDisplay")) {
-        void *d = ((void *(*)(void *))fn)((void *)(uintptr_t)r0);
-        return tl_a32_intern_host(d);
-    }
-    if (!strcmp(name, "eglInitialize")) {
-        int (*f)(void *, int32_t *, int32_t *) = fn;
-        return (uint32_t)f(tl_a32_hostptr(r0), (int32_t *)host(r1), (int32_t *)host(r2));
-    }
-    if (!strcmp(name, "eglChooseConfig")) {
-        int (*f)(void *, const int *, void *, int, int *) = fn;
-        void *cfg = NULL;
-        int n = 0;
-        int ok = f(tl_a32_hostptr(r0), (const int *)host(r1), &cfg, 1, &n);
-        uint32_t *out = (uint32_t *)host(r2); if (out && n) *out = tl_a32_intern_host(cfg);
-        int32_t *num = (int32_t *)host(load32(CPU.r[R_SP])); if (num) *num = n;
+    uint32_t s0 = load32(CPU.r[R_SP]);   /* a fifth argument */
+    if (!strcmp(name, "eglGetDisplay"))
+        return tl_a32_intern_host(((void *(*)(void *))fn)((void *)(uintptr_t)r0));
+    if (!strcmp(name, "eglInitialize"))
+        return (uint32_t)((int (*)(void *, int32_t *, int32_t *))fn)(EH(r0), (int32_t *)host(r1), (int32_t *)host(r2));
+    if (!strcmp(name, "eglTerminate"))
+        return (uint32_t)((int (*)(void *))fn)(EH(r0));
+    if (!strcmp(name, "eglSwapInterval"))
+        return (uint32_t)((int (*)(void *, int))fn)(EH(r0), (int)r1);
+    if (!strcmp(name, "eglQueryString"))
+        return egl_guest_string(((const char *(*)(void *, int))fn)(EH(r0), (int)r1));
+    if (!strcmp(name, "eglChooseConfig") || !strcmp(name, "eglGetConfigs")) {
+        bool choose = name[3] == 'C';
+        int size = (int)(choose ? r3 : r2);
+        uint32_t out = choose ? r2 : r1, numva = choose ? s0 : r3;
+        void *cfg[64];
+        int n = 0, ok;
+        if (choose) ok = ((int (*)(void *, const int *, void **, int, int *))fn)(EH(r0), (const int *)host(r1), cfg, 64, &n);
+        else ok = ((int (*)(void *, void **, int, int *))fn)(EH(r0), cfg, 64, &n);
+        if (n > 64) n = 64;
+        uint32_t k = out ? egl_configs_out(cfg, n, out, size) : (uint32_t)n;
+        int32_t *num = (int32_t *)host(numva); if (num) *num = (int32_t)k;
         return (uint32_t)ok;
     }
-    if (!strcmp(name, "eglCreateWindowSurface")) {
-        void *(*f)(void *, void *, void *, const int *) = fn;
-        void *s = f(tl_a32_hostptr(r0), tl_a32_hostptr(r1), tl_a32_hostptr(r2), (const int *)host(r3));
-        return tl_a32_intern_host(s);
-    }
-    if (!strcmp(name, "eglCreateContext")) {
-        void *(*f)(void *, void *, void *, const int *) = fn;
-        void *s = f(tl_a32_hostptr(r0), tl_a32_hostptr(r1), tl_a32_hostptr(r2), (const int *)host(r3));
-        return tl_a32_intern_host(s);
-    }
-    if (!strcmp(name, "eglMakeCurrent")) {
-        int (*f)(void *, void *, void *, void *) = fn;
-        uint32_t ctx = load32(CPU.r[R_SP]);
-        return (uint32_t)f(tl_a32_hostptr(r0), tl_a32_hostptr(r1), tl_a32_hostptr(r2), tl_a32_hostptr(ctx));
-    }
-    if (!strcmp(name, "eglSwapBuffers") || !strcmp(name, "eglDestroySurface") || !strcmp(name, "eglDestroyContext")) {
-        int (*f)(void *, void *) = fn;
-        return (uint32_t)f(tl_a32_hostptr(r0), tl_a32_hostptr(r1));
-    }
+    if (!strcmp(name, "eglGetConfigAttrib"))
+        return (uint32_t)((int (*)(void *, void *, int, int32_t *))fn)(EH(r0), EH(r1), (int)r2, (int32_t *)host(r3));
+    if (!strcmp(name, "eglQuerySurface") || !strcmp(name, "eglQueryContext"))
+        return (uint32_t)((int (*)(void *, void *, int, int32_t *))fn)(EH(r0), EH(r1), (int)r2, (int32_t *)host(r3));
+    if (!strcmp(name, "eglSurfaceAttrib"))
+        return (uint32_t)((int (*)(void *, void *, int, int))fn)(EH(r0), EH(r1), (int)r2, (int)r3);
+    if (!strcmp(name, "eglCreateWindowSurface") || !strcmp(name, "eglCreateContext"))
+        return tl_a32_intern_host(((void *(*)(void *, void *, void *, const int *))fn)(EH(r0), EH(r1), EH(r2), (const int *)host(r3)));
+    if (!strcmp(name, "eglCreatePbufferSurface"))
+        return tl_a32_intern_host(((void *(*)(void *, void *, const int *))fn)(EH(r0), EH(r1), (const int *)host(r2)));
+    if (!strcmp(name, "eglMakeCurrent"))
+        return (uint32_t)((int (*)(void *, void *, void *, void *))fn)(EH(r0), EH(r1), EH(r2), EH(s0));
+    if (!strcmp(name, "eglSwapBuffers") || !strcmp(name, "eglDestroySurface") || !strcmp(name, "eglDestroyContext"))
+        return (uint32_t)((int (*)(void *, void *))fn)(EH(r0), EH(r1));
+    if (!strcmp(name, "eglGetCurrentContext") || !strcmp(name, "eglGetCurrentDisplay"))
+        return tl_a32_intern_host(((void *(*)(void))fn)());
+    if (!strcmp(name, "eglGetCurrentSurface"))
+        return tl_a32_intern_host(((void *(*)(int))fn)((int)r0));
+    if (!strcmp(name, "eglGetError") || !strcmp(name, "eglWaitGL") || !strcmp(name, "eglReleaseThread") || !strcmp(name, "eglQueryAPI"))
+        return (uint32_t)((int (*)(void))fn)();
+    if (!strcmp(name, "eglBindAPI") || !strcmp(name, "eglWaitNative"))
+        return (uint32_t)((int (*)(int))fn)((int)r0);
     if (!strcmp(name, "eglGetProcAddress")) {
+        /* a guest-callable import slot for the name (the GL bridge's), not a host pointer the guest can't run */
         const char *n = (const char *)host(r0);
-        void *p = n ? ((void *(*)(const char *))fn)(n) : NULL;
-        return tl_a32_intern_host(p);
+        void *xd = NULL;
+        if (!n || (!a32x_find(n, &xd) && strncmp(n, "egl", 3))) return 0;
+        return (uint32_t)(uintptr_t)resolve_imp(n);
     }
-    typedef uint32_t (*f3)(uint32_t, uint32_t, uint32_t);
-    return ((f3)fn)(r0, r1, r2);
+    static int said;
+    if (said++ < 20) tl_log_line("a32: %s is not translated for 32-bit code; returning 0", name);
+    return 0;
 }
+#undef EH
 
 static void seed_imports(void)
 {
