@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include "husk-tl-bionic.h"
@@ -222,7 +223,8 @@ uint32_t tl_a32_ref(jobj *o) { return to_h(o); }
 
 void tl_a32_reset(void)
 {
-    Gheap = GHEAP;
+    /* Gheap stays where it is: the libc bridge keeps blocks (free lists, stdio, errno, tables) in what was handed out,
+     * so a game started again in the same session gets fresh space after the old one's */
     Gused = false;
     Gnhand = 1;
     nGfree = 0;
@@ -248,6 +250,7 @@ bool tl_a32_is_elf(const uint8_t *f, size_t n)
 static uint32_t imp_va(int i) { return IMP_BASE + (uint32_t)i * IMP_SLOT; }
 
 static uint32_t load32(uint32_t a);
+static void trail_install(void);
 static void store32(uint32_t a, uint32_t v);
 static void store16(uint32_t a, uint32_t v);
 static void store8(uint32_t a, uint32_t v);
@@ -1216,7 +1219,8 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
     if (!tl_a32_is_elf(file, flen)) return false;
     if (!Gmem) {
         Gmem = calloc(1, GSIZE);
-        if (!Gmem) return false;
+        if (!Gmem) { tl_log_line("a32: no host memory for the 256 MiB guest space"); return false; }
+        trail_install();
         Gcap = GSIZE; Gheap = GHEAP;
         seed_imports();
         /* JNIEnv / JavaVM: pointer to vtable of import-like JNI slots */
@@ -1427,7 +1431,119 @@ static uint32_t pc_val(void)
     return CPU.r[R_PC] + ((CPU.cpsr & 0x20) ? 2 : 4);
 }
 
+/* ------------------------------------------------------------------ crash trail */
+
+/* Each guest thread's last imports, written out if the process takes a fatal signal: an abort or a
+ * crash inside the host (a GL driver handed a bad size, an allocation that fails) then names the
+ * call that led to it. */
+#define TRAIL 24
+typedef struct {
+    int idx[TRAIL];
+    uint32_t a[TRAIL][4], lr[TRAIL];
+    unsigned n;
+    volatile int inside;   /* the import at n-1 has not returned yet */
+} a32_trail;
+static a32_trail *Gtrails[64];
+static int nGtrails;
+static _Thread_local a32_trail *Tt;
+static struct sigaction Gold_abrt, Gold_segv;
+static volatile int Gdumping;
+
+static void tw(const char *s) { if (s) write(2, s, strlen(s)); }
+static void tw_hex(uint32_t v)
+{
+    char b[11] = "0x";
+    for (int i = 0; i < 8; i++) b[2 + i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15];
+    b[10] = 0;
+    tw(b);
+}
+static void tw_dec(int v)
+{
+    char b[16]; int k = 15; b[k] = 0;
+    unsigned u = v < 0 ? (unsigned)-v : (unsigned)v;
+    do { b[--k] = (char)('0' + u % 10); u /= 10; } while (u && k);
+    if (v < 0 && k) b[--k] = '-';
+    tw(b + k);
+}
+static void trail_dump(int sig)
+{
+    if (__atomic_exchange_n(&Gdumping, 1, __ATOMIC_SEQ_CST)) return;
+    tw("\na32: fatal signal "); tw_dec(sig); tw("; the last imports of each guest thread (oldest first):\n");
+    for (int t = 0; t < nGtrails && t < 64; t++) {
+        a32_trail *T = Gtrails[t];
+        if (!T || !T->n) continue;
+        tw("a32: thread "); tw_dec(t); tw(T == Tt ? " (the one that took the signal)" : "");
+        tw(T->inside ? ", stopped inside its last import:\n" : ":\n");
+        unsigned first = T->n > TRAIL ? T->n - TRAIL : 0;
+        for (unsigned i = first; i < T->n; i++) {
+            unsigned s = i % TRAIL;
+            int idx = T->idx[s];
+            tw("a32:   ");
+            if (idx >= (int)JNI_SLOT) { tw("JNI #"); tw_dec(idx - (int)JNI_SLOT); }
+            else if (idx >= (int)VM_SLOT) { tw("JavaVM #"); tw_dec(idx - (int)VM_SLOT); }
+            else if (idx >= 0 && idx < Gnimp) tw(Gimp_name[idx]);
+            else { tw("import #"); tw_dec(idx); }
+            tw("("); tw_hex(T->a[s][0]); tw(", "); tw_hex(T->a[s][1]); tw(", "); tw_hex(T->a[s][2]); tw(", "); tw_hex(T->a[s][3]);
+            tw(") from "); tw_hex(T->lr[s]); tw("\n");
+        }
+    }
+}
+static void trail_chain(const struct sigaction *old, int sig, siginfo_t *si, void *uc)
+{
+    if (old->sa_flags & SA_SIGINFO) { if (old->sa_sigaction) old->sa_sigaction(sig, si, uc); return; }
+    if (old->sa_handler == SIG_IGN) return;
+    if (old->sa_handler == SIG_DFL) { signal(sig, SIG_DFL); raise(sig); return; }
+    old->sa_handler(sig);
+}
+static void trail_signal(int sig, siginfo_t *si, void *uc)
+{
+    trail_dump(sig);
+    trail_chain(sig == SIGABRT ? &Gold_abrt : &Gold_segv, sig, si, uc);
+}
+static void trail_install_once(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = trail_signal;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGABRT, &sa, &Gold_abrt);
+    sigaction(SIGSEGV, &sa, &Gold_segv);
+}
+static void trail_install(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, trail_install_once);
+}
+static a32_trail *trail_me(void)
+{
+    if (Tt) return Tt;
+    a32_trail *T = calloc(1, sizeof(*T));
+    if (!T) return NULL;
+    pthread_mutex_lock(&Gtab_lk);
+    if (nGtrails < 64) Gtrails[nGtrails++] = T;
+    pthread_mutex_unlock(&Gtab_lk);
+    Tt = T;
+    return T;
+}
+
+static void do_import_inner(int idx);
 static void do_import(int idx)
+{
+    a32_trail *T = trail_me();
+    if (T) {
+        unsigned s = T->n % TRAIL;
+        T->idx[s] = idx;
+        T->a[s][0] = CPU.r[0]; T->a[s][1] = CPU.r[1]; T->a[s][2] = CPU.r[2]; T->a[s][3] = CPU.r[3];
+        T->lr[s] = CPU.r[R_LR];
+        T->inside = 1;
+        __atomic_store_n(&T->n, T->n + 1, __ATOMIC_RELEASE);
+    }
+    do_import_inner(idx);
+    if (T) T->inside = 0;
+}
+
+static void do_import_inner(int idx)
 {
     if (idx >= (int)VM_SLOT && idx < (int)JNI_SLOT) {
         /* JavaVM: AttachCurrentThread(4), GetEnv(6) and AttachCurrentThreadAsDaemon(7) hand out the one JNIEnv */
