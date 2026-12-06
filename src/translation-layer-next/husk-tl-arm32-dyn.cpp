@@ -23,6 +23,8 @@
 
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
+#include <dynarmic/interface/A32/coprocessor.h>
+#include <mach/mach_time.h>
 #include <dynarmic/interface/exclusive_monitor.h>
 
 #include "husk-tl-arm32-dyn.h"
@@ -171,6 +173,44 @@ struct Env final : A32::UserCallbacks {
     std::uint64_t GetTicksRemaining() override { return 0x7fffffff; }
 };
 
+/*
+ * Coprocessors 14 and 15, for what user code reaches through them. Without one, Dynarmic stops on an assertion that
+ * takes the whole app down; OpenSSL's start-up does exactly that, reading the generic timer (MRRC p15, c14) to see if it
+ * may. Here: the timer counts (the iPhone's 24 MHz clock, the rate ARM's generic timer has on it), CNTFRQ says so, the
+ * thread ID registers hold what is stored in them, and anything else reads 0 and ignores writes (cache and barrier
+ * operations that ARMv6 code issues through c7, performance counters).
+ */
+class HuskCoproc final : public A32::Coprocessor {
+    using R = A32::CoprocReg;
+    std::uint32_t zero[2] = {0, 0}, sink[2] = {0, 0}, tpidrurw = 0, tpidruro = 0, cntfrq = 24000000;
+    static std::uint64_t counter(void *, std::uint32_t, std::uint32_t) { return mach_absolute_time(); }
+    static std::uint64_t nothing(void *, std::uint32_t, std::uint32_t) { return 0; }
+    static Callback none() { return Callback{nothing, std::nullopt}; }
+
+public:
+    std::optional<Callback> CompileInternalOperation(bool, unsigned, R, R, R, unsigned) override { return none(); }
+    CallbackOrAccessOneWord CompileSendOneWord(bool two, unsigned opc1, R CRn, R CRm, unsigned opc2) override
+    {
+        if (!two && opc1 == 0 && CRn == R::C13 && CRm == R::C0 && opc2 == 2) return &tpidrurw;
+        return &sink[0];
+    }
+    CallbackOrAccessTwoWords CompileSendTwoWords(bool, unsigned, R) override { return std::array<std::uint32_t *, 2>{&sink[0], &sink[1]}; }
+    CallbackOrAccessOneWord CompileGetOneWord(bool two, unsigned opc1, R CRn, R CRm, unsigned opc2) override
+    {
+        if (!two && opc1 == 0 && CRn == R::C13 && CRm == R::C0 && opc2 == 2) return &tpidrurw;
+        if (!two && opc1 == 0 && CRn == R::C13 && CRm == R::C0 && opc2 == 3) return &tpidruro;
+        if (!two && opc1 == 0 && CRn == R::C14 && CRm == R::C0 && opc2 == 0) return &cntfrq;
+        return &zero[0];
+    }
+    CallbackOrAccessTwoWords CompileGetTwoWords(bool two, unsigned opc, R CRm) override
+    {
+        if (!two && CRm == R::C14 && opc <= 1) return Callback{counter, std::nullopt};   /* CNTPCT, CNTVCT */
+        return std::array<std::uint32_t *, 2>{&zero[0], &zero[1]};
+    }
+    std::optional<Callback> CompileLoadWords(bool, bool, R, std::optional<std::uint8_t>) override { return none(); }
+    std::optional<Callback> CompileStoreWords(bool, bool, R, std::optional<std::uint8_t>) override { return none(); }
+};
+
 thread_local std::vector<std::unique_ptr<Env>> t_pool;
 thread_local std::size_t t_depth;
 
@@ -192,6 +232,12 @@ Env *env_for_depth(std::size_t depth)
         conf.define_unpredictable_behaviour = true;
         conf.enable_cycle_counting = false;
         conf.code_cache_size = kCodeCache;
+        {
+            /* one per Jit: the thread ID registers are per thread, and the code compiled for them holds their address */
+            auto cp = std::make_shared<HuskCoproc>();
+            conf.coprocessors[14] = cp;
+            conf.coprocessors[15] = cp;
+        }
         try {
             e->jit = std::make_unique<A32::Jit>(conf);
         } catch (...) {
