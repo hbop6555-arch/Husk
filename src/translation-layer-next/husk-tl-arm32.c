@@ -25,6 +25,7 @@
 #include "husk-tl-jni-internal.h"
 #include "husk-tl-ld.h"
 #include "husk-tl-xmem.h"
+#include "husk-tl-arm32-dyn.h"
 
 void *tl_nwindow_get(void);
 
@@ -38,24 +39,30 @@ void *tl_nwindow_get(void);
 #define JNI_VM   0x0F810000u
 #define SENTINEL 0x0FFF0000u
 #define MAX_IMP  1024
+/* Slots past the imports: the JavaVM's functions (VM_SLOT + vtable index 3..7) and the JNIEnv's
+ * (JNI_SLOT + vtable index). They used to start at 199/200, inside the import range, so a library
+ * with more than 199 imports had its imports answered as JNI calls. */
+#define VM_SLOT    2040u
+#define JNI_SLOT   2048u
+#define N_SLOTS    (JNI_SLOT + 256u)
+/* Every slot holds "svc #(SVC_IMPORT | slot); bx lr", and SENTINEL holds "svc #SVC_RETURN", so code
+ * running on Dynarmic traps into dyn_svc. The interpreter recognises the same slots by address. */
+#define SVC_IMPORT 0x800000u
+#define SVC_RETURN 0xFFFFFFu
 
 enum { R_SP = 13, R_LR = 14, R_PC = 15 };
 
-typedef struct {
-    uint32_t r[16];
-    uint32_t cpsr;          /* NZCV in 31..28, T in bit 5 */
-    uint32_t fpscr;
-    uint64_t d[16];
-} a32_cpu;
+typedef a32dyn_cpu a32_cpu;   /* NZCV in cpsr 31..28, T in bit 5; the layout husk-tl-arm32-dyn.cpp syncs */
 
 static uint8_t *Gmem;
 static size_t Gcap;
 static uint32_t Gheap;
-static a32_cpu CPU;
+/* One register file per host thread: on Dynarmic guest threads run at once. */
+static _Thread_local a32_cpu CPU;
 static pthread_mutex_t Glk = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int Gdepth;
-static int Gunk;
-static uint8_t ITn, ITcond, ITmask;
+static _Thread_local int Gunk;
+static _Thread_local uint8_t ITn, ITcond, ITmask;
 static int Gnimp;
 static void *Gimp_fn[MAX_IMP];
 static char Gimp_name[MAX_IMP][96];
@@ -63,6 +70,8 @@ static bool Gused;
 static int nM;
 static void *Hptr[512];
 static int nHptr = 1;
+/* The guest heap, handle and host-pointer tables, shared by guest threads running at once. */
+static pthread_mutex_t Gtab_lk = PTHREAD_MUTEX_INITIALIZER;
 
 static jobj *Ghand[4096];
 static int Gnhand = 1;
@@ -76,18 +85,26 @@ static uint8_t *host(uint32_t va)
 static uint32_t halloc(uint32_t n)
 {
     n = (n + 15u) & ~15u;
-    if (Gheap + n >= IMP_BASE) return 0;
-    uint32_t p = Gheap; Gheap += n; return p;
+    uint32_t p = 0;
+    pthread_mutex_lock(&Gtab_lk);
+    if (Gheap + n < IMP_BASE) { p = Gheap; Gheap += n; }
+    pthread_mutex_unlock(&Gtab_lk);
+    return p;
 }
 
 static uint32_t to_h(jobj *o)
 {
     if (!o) return 0;
-    for (int i = 1; i < Gnhand; i++) if (Ghand[i] == o) return (uint32_t)i;
-    if (Gnhand >= 4096) Gnhand = 1;
-    int i = Gnhand++;
-    Ghand[i] = o;
-    o->refs++;
+    pthread_mutex_lock(&Gtab_lk);
+    int i;
+    for (i = 1; i < Gnhand; i++) if (Ghand[i] == o) break;
+    if (i >= Gnhand) {
+        if (Gnhand >= 4096) Gnhand = 1;
+        i = Gnhand++;
+        Ghand[i] = o;
+        o->refs++;
+    }
+    pthread_mutex_unlock(&Gtab_lk);
     return (uint32_t)i;
 }
 static jobj *from_h(uint32_t h) { return h && h < 4096 ? Ghand[h] : NULL; }
@@ -101,10 +118,14 @@ uint32_t tl_a32_alloc(uint32_t n) { return Gmem ? halloc(n) : 0; }
 uint32_t tl_a32_intern_host(void *p)
 {
     if (!p) return 0;
-    for (int i = 1; i < nHptr; i++) if (Hptr[i] == p) return (uint32_t)i;
-    if (nHptr >= 512) return 0;
-    int i = nHptr++;
-    Hptr[i] = p;
+    pthread_mutex_lock(&Gtab_lk);
+    int i;
+    for (i = 1; i < nHptr; i++) if (Hptr[i] == p) break;
+    if (i >= nHptr) {
+        if (nHptr >= 512) i = 0;
+        else { i = nHptr++; Hptr[i] = p; }
+    }
+    pthread_mutex_unlock(&Gtab_lk);
     return (uint32_t)i;
 }
 void *tl_a32_hostptr(uint32_t h) { return h && h < 512 ? Hptr[h] : NULL; }
@@ -137,6 +158,8 @@ static uint32_t imp_va(int i) { return IMP_BASE + (uint32_t)i * IMP_SLOT; }
 
 static uint32_t load32(uint32_t a);
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+static bool dyn_svc(uint32_t swi);
+static uint32_t thread_stack(void);
 
 static int intern_imp(const char *name, void *fn, int kind)
 {
@@ -359,12 +382,12 @@ static uint32_t wrap_cond_wait(uint32_t cv, uint32_t mu, uint32_t a, uint32_t b)
     pthread_cond_t *x = guest_cond(cv);
     pthread_mutex_t *m = guest_mutex(mu);
     if (!x || !m) return 0;
+    /* The interpreter's one CPU is held across guest code; Dynarmic holds no lock. */
+    bool lk = !a32dyn_ready();
     int depth = Gdepth;
-    Gdepth = 0;
-    pthread_mutex_unlock(&Glk);
+    if (lk) { Gdepth = 0; pthread_mutex_unlock(&Glk); }
     int r = pthread_cond_wait(x, m);
-    pthread_mutex_lock(&Glk);
-    Gdepth = depth;
+    if (lk) { pthread_mutex_lock(&Glk); Gdepth = depth; }
     return (uint32_t)r;
 }
 static uint32_t wrap_attr_init(uint32_t attr, uint32_t a, uint32_t b, uint32_t c)
@@ -845,13 +868,22 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
         gwrite(env_ptr, &vt, 4);
         gwrite(vm_ptr, &vvt, 4);
         for (int i = 0; i < 256; i++) {
-            uint32_t slot = IMP_BASE + (uint32_t)(200 + i) * IMP_SLOT; /* JNI helpers start at 200 */
+            uint32_t slot = IMP_BASE + (JNI_SLOT + (uint32_t)i) * IMP_SLOT;
             uint32_t *e = (uint32_t *)host(vt + (uint32_t)i * 4);
             if (e) *e = slot;
         }
-        uint32_t vmfn = IMP_BASE + 199u * IMP_SLOT;
-        uint32_t *ve = (uint32_t *)host(vvt + 4 * 6); /* GetEnv is index 6 on JavaVM */
-        if (ve) *ve = vmfn;
+        /* JavaVM: DestroyJavaVM 3, AttachCurrentThread 4, DetachCurrentThread 5, GetEnv 6, AttachCurrentThreadAsDaemon 7 */
+        for (uint32_t k = 3; k <= 7; k++) {
+            uint32_t *ve = (uint32_t *)host(vvt + 4 * k);
+            if (ve) *ve = IMP_BASE + (VM_SLOT + k) * IMP_SLOT;
+        }
+        for (uint32_t s = 0; s < N_SLOTS; s++) {
+            uint32_t ins[2] = { 0xEF000000u | SVC_IMPORT | s, 0xE12FFF1Eu };   /* svc; bx lr */
+            gwrite(IMP_BASE + s * IMP_SLOT, ins, 8);
+        }
+        uint32_t ret = 0xEF000000u | SVC_RETURN;
+        gwrite(SENTINEL, &ret, 4);
+        a32dyn_init(Gmem, (uint32_t)Gcap, dyn_svc);
     }
     ehdr32 eh; memcpy(&eh, file, sizeof(eh));
     if (eh.phoff + (uint32_t)eh.phnum * eh.phentsize > flen) return false;
@@ -1040,17 +1072,19 @@ static uint32_t pc_val(void)
 
 static void do_import(int idx)
 {
-    if (idx == 199) {
+    if (idx >= (int)VM_SLOT && idx < (int)JNI_SLOT) {
+        /* JavaVM: AttachCurrentThread(4), GetEnv(6) and AttachCurrentThreadAsDaemon(7) hand out the one JNIEnv */
+        int k = idx - (int)VM_SLOT;
         uint32_t *out = (uint32_t *)host(CPU.r[1]);
-        if (out) *out = JNI_ENV;
+        if (out && (k == 4 || k == 6 || k == 7)) *out = JNI_ENV;
         CPU.r[0] = 0;
         CPU.r[R_PC] = CPU.r[R_LR];
         return;
     }
-    if (idx >= 200) {
-        /* JNI: r0 = env, r1.. args. id = idx - 200 */
+    if (idx >= (int)JNI_SLOT) {
+        /* JNI: r0 = env, r1.. args. id = idx - JNI_SLOT */
         uint32_t args[8] = { CPU.r[0], CPU.r[1], CPU.r[2], CPU.r[3], load32(CPU.r[R_SP]), load32(CPU.r[R_SP]+4), load32(CPU.r[R_SP]+8), load32(CPU.r[R_SP]+12) };
-        CPU.r[0] = jcall(idx - 200, args);
+        CPU.r[0] = jcall(idx - (int)JNI_SLOT, args);
         CPU.r[R_PC] = CPU.r[R_LR];
         return;
     }
@@ -1079,6 +1113,19 @@ static void do_import(int idx)
         else tl_log_line("a32: import %s unhooked", nm);
     }
     CPU.r[R_PC] = CPU.r[R_LR];
+}
+
+/* An svc from guest code running on Dynarmic: an import slot, the return sentinel, or a system call. */
+static bool dyn_svc(uint32_t swi)
+{
+    if (swi == SVC_RETURN) return true;
+    if (swi & SVC_IMPORT) {
+        do_import((int)(swi & ~SVC_IMPORT));
+        return CPU.r[R_PC] == SENTINEL;
+    }
+    if (++Gunk < 8) tl_log_line("a32: svc #%u (system call %u) from guest code", swi, CPU.r[7]);
+    CPU.r[0] = (uint32_t)-38;   /* -ENOSYS */
+    return false;
 }
 
 static int exec_arm(uint32_t insn);
@@ -1569,6 +1616,17 @@ static int exec_thumb(void)
     return 1;
 }
 
+/* Each host thread that runs guest code gets its own 1 MiB guest stack (they all used GSTACK). */
+static _Thread_local uint32_t Gstack_top;
+static uint32_t thread_stack(void)
+{
+    if (!Gstack_top) {
+        uint32_t b = halloc(1u << 20);
+        Gstack_top = b ? b + (1u << 20) - 64u : GSTACK;
+    }
+    return Gstack_top;
+}
+
 static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
     uint32_t save[16]; uint32_t cpsr = CPU.cpsr;
@@ -1576,14 +1634,16 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
     memcpy(save, CPU.r, sizeof(save));
     memset(CPU.r, 0, sizeof(CPU.r));
     CPU.r[0] = r0; CPU.r[1] = r1; CPU.r[2] = r2; CPU.r[3] = r3;
-    CPU.r[R_SP] = (sp >= GHEAP && sp <= GSTACK) ? sp : GSTACK;
+    CPU.r[R_SP] = (sp >= GHEAP && sp <= GSTACK) ? sp : thread_stack();
     CPU.r[R_LR] = SENTINEL;
     CPU.r[R_PC] = pc & ~1u;
     CPU.cpsr = (pc & 1) ? 0x20 : 0;
     Gunk = 0;
-    for (int n = 0; n < 2000000; n++) {
-        if (!exec_one()) break;
-        if (CPU.r[R_PC] == SENTINEL) break;
+    if (!a32dyn_run(&CPU)) {
+        for (int n = 0; n < 2000000; n++) {
+            if (!exec_one()) break;
+            if (CPU.r[R_PC] == SENTINEL) break;
+        }
     }
     int32_t r = (int32_t)CPU.r[0];
     memcpy(CPU.r, save, sizeof(save)); CPU.cpsr = cpsr;
@@ -1593,9 +1653,12 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
 int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
     int nested = Gdepth++;
-    if (!nested) pthread_mutex_lock(&Glk);
+    /* The interpreter has one CPU for every thread; on Dynarmic each thread has its own, so guest threads run at once. */
+    bool lk = !nested && !a32dyn_ready();
+    if (lk) pthread_mutex_lock(&Glk);
     int32_t r = a32_call_inner(pc, r0, r1, r2, r3);
-    if (--Gdepth == 0) pthread_mutex_unlock(&Glk);
+    --Gdepth;
+    if (lk) pthread_mutex_unlock(&Glk);
     return r;
 }
 
@@ -1616,10 +1679,17 @@ int32_t tl_a32_jni_onload(tl_lib *L)
 
 bool tl_a32_init(tl_lib *L)
 {
-    /* Static constructors of a 32-bit game are Thumb-2 C++ and not a complete
-     * ISA yet; running them is what left Minecraft on "loading the engine"
-     * for minutes. NativeActivity still starts from ANativeActivity_onCreate. */
-    (void)L;
+    /* The interpreter cannot run a game's static constructors (Thumb-2 C++ it does not fully decode;
+     * that left Minecraft on "loading the engine" for minutes). Dynarmic can, and C++ games need them. */
+    struct a32_mapped *m = meta(L);
+    if (!m || !a32dyn_ready()) return true;
+    int n = 0;
+    if (m->init) { tl_a32_call(m->init, 0, 0, 0, 0); n++; }
+    for (uint32_t o = 0; o + 4 <= m->init_arraysz; o += 4) {
+        uint32_t f = load32(m->init_array + o);
+        if (f && f != 0xFFFFFFFFu) { tl_a32_call(f, 0, 0, 0, 0); n++; }
+    }
+    tl_log_line("a32: ran %d static constructor%s", n, n == 1 ? "" : "s");
     return true;
 }
 
@@ -1642,12 +1712,14 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
         if (ng < 4) rs[ng++] = lo; else extra[ne++] = lo;
         if (wide) { if (ng < 4) rs[ng++] = hi; else extra[ne++] = hi; }
     }
-    /* push extras */
-    uint32_t sp = GSTACK;
-    for (int i = ne - 1; i >= 0; i--) { sp -= 4; store32(sp, extra[i]); }
+    /* arguments past r3 go on this thread's guest stack, where the callee's sp will be */
     uint32_t save_sp = CPU.r[R_SP];
+    uint32_t base = (save_sp >= GHEAP && save_sp <= GSTACK) ? save_sp : thread_stack();
+    uint32_t sp = (base - 64u - (uint32_t)ne * 4u) & ~7u;
+    for (int i = 0; i < ne; i++) store32(sp + (uint32_t)i * 4u, extra[i]);
+    CPU.r[R_SP] = sp;
     int32_t r = tl_a32_call(pc, rs[0], rs[1], rs[2], rs[3]);
-    (void)save_sp;
+    CPU.r[R_SP] = save_sp;
     char rk = m->shorty[0];
     if (rk == 'L' || rk == '[') ret->l = from_h((uint32_t)r);
     else if (rk == 'Z') { ret->j = 0; ret->z = (uint8_t)r; }
