@@ -696,7 +696,19 @@ void tl_inq_touch(int phase, int id, float x, float y)
         IQ.px[idx] = x; IQ.py[idx] = y;
         action = IQ.nptr == 1 ? 0 /* DOWN */ : (5 /* POINTER_DOWN */ | (idx << 8));
     } else if (idx < 0) { pthread_mutex_unlock(&IQ.mu); return; }
-    else if (phase == 1) { IQ.px[idx] = x; IQ.py[idx] = y; action = 2; }
+    else if (phase == 1) {
+        IQ.px[idx] = x; IQ.py[idx] = y; action = 2;
+        /* a move still waiting in the queue with the same fingers takes the new positions instead of a new event (Android batches moves) */
+        tl_ievent *t = IQ.tail;
+        bool same = t && t->type == 2 && t->action == 2 && t->nptr == IQ.nptr;
+        for (int i = 0; same && i < IQ.nptr; i++) same = t->pid[i] == IQ.pid[i];
+        if (same) {
+            for (int i = 0; i < IQ.nptr; i++) { t->px[i] = IQ.px[i]; t->py[i] = IQ.py[i]; }
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); t->time = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+            pthread_mutex_unlock(&IQ.mu);
+            return;
+        }
+    }
     else if (phase == 2) { IQ.px[idx] = x; IQ.py[idx] = y; action = IQ.nptr == 1 ? 1 /* UP */ : (6 /* POINTER_UP */ | (idx << 8)); }
     else action = 3;
     tl_ievent *e = calloc(1, sizeof(*e));
