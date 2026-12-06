@@ -1679,15 +1679,19 @@ static void trail_signal(int sig, siginfo_t *si, void *uc)
  * doing: how many imports it made since the last look, whether it is blocked inside one, and its last ones. */
 unsigned long husk_unity_frames(void);   /* husk-tl-unity-app.c: the frames the game drew ("alive: N frames"); the java app's own
                                           * tl_javaapp_frames counts Husk's compositor ticks, which go on while the game is stuck */
+static unsigned Gstall_seen[64];   /* each trail's count at the watcher's last look (every 5 s) */
 static void stall_thread_dump(void)
 {
-    static unsigned seen[64];
+    unsigned *seen = Gstall_seen;
     tl_log_line("a32: no new frame for 20 s; what each guest thread is doing:");
     for (int t = 0; t < nGtrails && t < 64; t++) {
         a32_trail *T = Gtrails[t];
         if (!T || !T->n) continue;
         unsigned n = __atomic_load_n(&T->n, __ATOMIC_ACQUIRE), d = n - seen[t];
-        seen[t] = n;
+        if (!d && !T->inside) {   /* a thread of an app that is gone (trails outlive a switch), or one looping in guest code */
+            tl_log_line("a32:  thread %d: no imports in the last 5 s (%u in all): in guest code, or ended", t, n);
+            continue;
+        }
         tl_log_line("a32:  thread %d: %u imports in all, %u lately, %s", t, n, d,
                     T->inside ? "blocked inside its last one:" : d ? "running:" : "in guest code, no imports lately; last ones:");
         unsigned first = n > TRAIL ? n - TRAIL : 0;   /* all it keeps: a loop longer than 8 imports showed only in part */
@@ -1711,6 +1715,8 @@ static void *stall_watch(void *arg)
     for (;;) {
         sleep(5);
         if (!Gused) { last = ~0ul; still = said = 0; continue; }
+        if (still + 1 >= 4 && !said) {}   /* the dump below compares with the previous look */
+        else for (int t = 0; t < nGtrails && t < 64; t++) if (Gtrails[t]) Gstall_seen[t] = __atomic_load_n(&Gtrails[t]->n, __ATOMIC_ACQUIRE);
         unsigned long f = husk_unity_frames();
         if (f != last) { last = f; still = 0; said = 0; continue; }
         if (++still >= 4 && !said) { said = 1; stall_thread_dump(); }
