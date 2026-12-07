@@ -20,6 +20,12 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/thread_info.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#endif
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-dvm-internal.h"
@@ -1727,10 +1733,16 @@ static void tw_dec(int v)
     if (v < 0 && k) b[--k] = '-';
     tw(b + k);
 }
+static void trail_body(void);
 static void trail_dump(int sig)
 {
     if (__atomic_exchange_n(&Gdumping, 1, __ATOMIC_SEQ_CST)) return;
     tw("\na32: fatal signal "); tw_dec(sig); tw("; the last imports of each guest thread (oldest first):\n");
+    trail_body();
+}
+/* Each guest thread's last imports, with write(2) only: safe in a signal handler and in a process whose locks are all held. */
+static void trail_body(void)
+{
     for (int t = 0; t < nGtrails && t < 64; t++) {
         a32_trail *T = Gtrails[t];
         if (!T || !T->n) continue;
@@ -1881,12 +1893,133 @@ static void *stall_watch(void *arg)
     }
     return NULL;
 }
+
+#if defined(__APPLE__)
+/*
+ * A freeze that stops everything (Football Heroes PRO and Online mid-match: no frames, no heartbeat line, no stall dump, no
+ * crash report) has every thread that logs waiting on a lock. The stall watcher above logs through tl_log_line, so it waits
+ * too. This one takes no lock: it reads counters, asks the kernel for every thread's registers, reads their stacks with
+ * vm_read_overwrite (a bad frame pointer can not fault it) and writes with write(2). Library names come from a table filled
+ * while the game was still running.
+ */
+
+typedef struct { uintptr_t lo, hi; char name[48]; } fz_img;
+static fz_img Gfz_img[160];
+static int nGfz_img;
+static uint32_t Gfz_img_seen;
+
+static void fz_images_refresh(void)          /* only while frames advance: dyld's lock is free then */
+{
+    uint32_t n = _dyld_image_count();
+    if (n == Gfz_img_seen) return;
+    Gfz_img_seen = n;
+    int k = 0;
+    for (uint32_t i = 0; i < n && k < (int)(sizeof(Gfz_img) / sizeof(Gfz_img[0])); i++) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        const char *path = _dyld_get_image_name(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i), lo = 0, hi = 0;
+        const struct load_command *lc = (const struct load_command *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
+            if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT")) {
+                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                lo = (uintptr_t)sg->vmaddr + slide; hi = lo + (uintptr_t)sg->vmsize;
+            }
+        if (!hi) continue;
+        const char *b = path ? strrchr(path, '/') : NULL;
+        Gfz_img[k].lo = lo; Gfz_img[k].hi = hi;
+        snprintf(Gfz_img[k].name, sizeof(Gfz_img[k].name), "%s", b ? b + 1 : path ? path : "?");
+        k++;
+    }
+    __atomic_store_n(&nGfz_img, k, __ATOMIC_RELEASE);
+}
+static void tw_hex64(uint64_t v)
+{
+    char b[19] = "0x"; int k = 2, started = 0;
+    for (int i = 15; i >= 0; i--) { int d = (int)((v >> (4 * i)) & 15); if (d || started || i == 0) { b[k++] = "0123456789abcdef"[d]; started = 1; } }
+    b[k] = 0; tw(b);
+}
+static void fz_where(uint64_t a)
+{
+    a &= 0x0000000FFFFFFFFFull;                  /* no pointer-authentication bits */
+    tw_hex64(a);
+    int n = __atomic_load_n(&nGfz_img, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (a >= Gfz_img[i].lo && a < Gfz_img[i].hi) {
+        tw(" ("); tw(Gfz_img[i].name); tw(" +"); tw_hex64(a - Gfz_img[i].lo); tw(")"); return;
+    }
+    if (Gmem && a >= (uintptr_t)Gmem && a < (uintptr_t)Gmem + Gcap) { tw(" (guest memory)"); return; }
+}
+static bool fz_read(uint64_t at, void *out, size_t n)
+{
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)at, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+}
+static void fz_dump(int round, unsigned long frames)
+{
+    tw("\n*** FREEZE"); if (round) tw(" (still)"); tw(": no new frame for "); tw_dec(round ? 30 : 10);
+    tw(" s at frame "); tw_dec((int)frames); tw(". Every thread, written without taking any lock:\n");
+    thread_act_array_t th = NULL; mach_msg_type_number_t nth = 0;
+    if (task_threads(mach_task_self(), &th, &nth) != KERN_SUCCESS) { tw("*** task_threads failed\n"); return; }
+    thread_t me = mach_thread_self();
+    for (mach_msg_type_number_t i = 0; i < nth; i++) {
+        if (th[i] == me) continue;
+        thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+        bool hx = thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS;
+        tw("*** thread "); tw_dec((int)i);
+        if (hx && xi.pth_name[0]) { tw(" '"); xi.pth_name[sizeof(xi.pth_name) - 1] = 0; tw(xi.pth_name); tw("'"); }
+        if (hx) {
+            static const char *rs[] = { "?", "running", "stopped", "waiting", "uninterruptible", "halted" };
+            tw(" "); tw(xi.pth_run_state >= 1 && xi.pth_run_state <= 5 ? rs[xi.pth_run_state] : "?");
+            tw(", cpu "); tw_dec((int)((xi.pth_user_time + xi.pth_system_time) / 1000000)); tw(" ms");
+        }
+        arm_thread_state64_t ts; mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&ts, &sc) != KERN_SUCCESS) { tw(": no registers\n"); continue; }
+        uint64_t pc = (uint64_t)__darwin_arm_thread_state64_get_pc(ts), lr = (uint64_t)__darwin_arm_thread_state64_get_lr(ts);
+        uint64_t fp = (uint64_t)__darwin_arm_thread_state64_get_fp(ts);
+        tw("\n***   pc "); fz_where(pc); tw("\n***   lr "); fz_where(lr); tw("\n");
+        for (int d = 0; d < 24 && fp && !(fp & 7); d++) {
+            uint64_t fr[2];
+            if (!fz_read(fp, fr, sizeof(fr)) || !fr[1]) break;
+            tw("***   <- "); fz_where(fr[1]); tw("\n");
+            if ((fr[0] & 0x0000000FFFFFFFFFull) <= fp) break;
+            fp = fr[0] & 0x0000000FFFFFFFFFull;
+        }
+    }
+    for (mach_msg_type_number_t i = 0; i < nth; i++) mach_port_deallocate(mach_task_self(), th[i]);
+    mach_port_deallocate(mach_task_self(), me);
+    vm_deallocate(mach_task_self(), (vm_address_t)th, nth * sizeof(thread_t));
+    tw("*** the game's threads, their last imports (oldest first):\n");
+    trail_body();
+    tw("*** end of freeze report\n");
+}
+static void *freeze_watch(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("husk-freeze-watch");
+    unsigned long last = ~0ul;
+    int still = 0, said = 0;
+    for (;;) {
+        sleep(1);
+        unsigned long gs = atomic_load(&Gguest_swaps);
+        unsigned long f = gs ? gs : husk_unity_frames();
+        if (f != last) { last = f; still = said = 0; fz_images_refresh(); continue; }
+        if (f < 30) continue;                    /* still loading */
+        ++still;
+        if ((still == 10 && said == 0) || (still == 30 && said == 1)) fz_dump(said++, f);
+    }
+    return NULL;
+}
+#endif
+
 static void trail_install_once(void)
 {
     {
         pthread_t th;
         pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &at, stall_watch, NULL) != 0) tl_log_line("a32: no stall watcher (pthread_create failed)");
+#if defined(__APPLE__)
+        if (pthread_create(&th, &at, freeze_watch, NULL) != 0) tl_log_line("a32: no freeze watcher (pthread_create failed)");
+#endif
         pthread_attr_destroy(&at);
     }
     struct sigaction sa;

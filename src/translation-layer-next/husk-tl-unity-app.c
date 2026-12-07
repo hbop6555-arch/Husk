@@ -16,6 +16,7 @@
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
 #if TARGET_OS_IPHONE
 #include <os/proc.h>
 #endif
@@ -105,9 +106,32 @@ static struct sigaction g_prev[32];
  * the guest library and offset of the faulting instruction and of the code that called it. The app's
  * own crash handling (which keeps the log file) runs after.
  */
+static void fatal_raw_hex(char *b, int *k, uint64_t v)
+{
+    b[(*k)++] = '0'; b[(*k)++] = 'x';
+    int started = 0;
+    for (int i = 15; i >= 0; i--) { int d = (int)((v >> (4 * i)) & 15); if (d || started || i == 0) { b[(*k)++] = "0123456789abcdef"[d]; started = 1; } }
+}
+/* write(2) only: what follows formats, names threads and takes the log's locks, and a crash on a thread that held one of
+ * those (or the malloc lock) would wait there for ever -- the whole app frozen and nothing said. This line comes first. */
+static void fatal_raw_line(int sig, const ucontext_t *uc, const void *addr)
+{
+    char b[160]; int k = 0;
+    const char *h = "=== FATAL signal "; while (*h) b[k++] = *h++;
+    if (sig >= 10) b[k++] = (char)('0' + sig / 10);
+    b[k++] = (char)('0' + sig % 10);
+    h = ": pc "; while (*h) b[k++] = *h++; fatal_raw_hex(b, &k, uc->uc_mcontext->__ss.__pc);
+    h = " lr "; while (*h) b[k++] = *h++; fatal_raw_hex(b, &k, uc->uc_mcontext->__ss.__lr);
+    h = " address "; while (*h) b[k++] = *h++; fatal_raw_hex(b, &k, (uint64_t)(uintptr_t)addr);
+    b[k++] = '\n';
+    ssize_t ignored = write(2, b, (size_t)k); (void)ignored;
+    if (tl_log_sink_fd >= 0) { ignored = write(tl_log_sink_fd, b, (size_t)k); (void)ignored; }
+}
+
 static void on_fatal(int sig, siginfo_t *info, void *uctx)
 {
     ucontext_t *uc = uctx;
+    fatal_raw_line(sig, uc, info ? info->si_addr : NULL);
     char tn[40] = "", a[200], b[200], c[200];
     pthread_getname_np(pthread_self(), tn, sizeof(tn));
     where(a, sizeof(a), (uintptr_t)uc->uc_mcontext->__ss.__pc);
@@ -161,20 +185,42 @@ static void guest_exit(int status)
     pthread_exit(NULL);
 }
 
+#if TARGET_OS_IPHONE
+static void mem_pressure(void *ctx)
+{
+    unsigned long level = dispatch_source_get_data((dispatch_source_t)ctx);
+    tl_log_line("unity: iOS says memory is %s (%zu MiB left before jetsam)",
+                (level & DISPATCH_MEMORYPRESSURE_CRITICAL) ? "CRITICAL: an app is about to be ended" : "getting low (warning)",
+                os_proc_available_memory() >> 20);
+}
+#endif
 /* Says every few seconds that the engine is alive, and how much memory the phone says is left: a silent death
  * leaves nothing else to tell a frozen game from a killed one, or a jetsam kill from a crash. */
 static void *heartbeat_thread(void *arg)
 {
     (void)arg;
     pthread_setname_np("husk-unity-hb");
+#if TARGET_OS_IPHONE
+    {   /* iOS warns before it ends an app for memory; say when it does */
+        static dispatch_source_t src;
+        if (!src && (src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                                  DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                                  dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)))) {
+            dispatch_source_set_event_handler_f(src, mem_pressure);
+            dispatch_set_context(src, (void *)src);
+            dispatch_resume(src);
+        }
+    }
+#endif
     unsigned long last = 0;
     for (int tick = 0;; tick++) {
         if (tick < 40) usleep(500000); else sleep(3);          /* twice a second for the first twenty seconds */
         unsigned long f = engine_frames();
 #if TARGET_OS_IPHONE
         size_t guest_va = 0, va = tl_mm_address_space_used(&guest_va);
-        tl_log_line("unity: alive: %lu frames (+%lu), %zu MiB left before jetsam, %.1f GiB of address space mapped (%.1f GiB by the game)",
-                    f, f - last, os_proc_available_memory() >> 20, va / 1073741824.0, guest_va / 1073741824.0);
+        time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
+        tl_log_line("unity: alive: %lu frames (+%lu) at %02d:%02d:%02d, %zu MiB left before jetsam, %.1f GiB of address space mapped (%.1f GiB by the game)",
+                    f, f - last, lt.tm_hour, lt.tm_min, lt.tm_sec, os_proc_available_memory() >> 20, va / 1073741824.0, guest_va / 1073741824.0);
 #else
         tl_log_line("unity: alive: %lu frames (+%lu)", f, f - last);
 #endif
