@@ -526,6 +526,15 @@ bool tl_audio_stream_alive(int id)
     pthread_mutex_unlock(&M.mu);
     return r;
 }
+int tl_audio_stream_pending(int id)   /* frames still to play, at the mixer's rate */
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    int n = s ? (int)s->count : 0;
+    pthread_mutex_unlock(&M.mu);
+    return n;
+}
+int tl_audio_mixer_rate(void) { return OUT_RATE; }
 void tl_audio_stream_play(int id, bool playing)
 {
     pthread_mutex_lock(&M.mu);

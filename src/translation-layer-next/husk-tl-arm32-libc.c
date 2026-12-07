@@ -2024,6 +2024,7 @@ typedef struct {
     size_t flen;
     uint64_t frames_out;
     uint64_t clock_us;                     /* with no stream: when the frames written so far would have played */
+    uint64_t idle_us, open_try_us;         /* nothing to play since; the last try for a stream that found none */
     uint32_t cb_fn, cb_a0, cb_a1, cb_a2;   /* a callback that is due */
     bool cb_due;
 } slobj;
@@ -2068,15 +2069,40 @@ static void sl_apply(slobj *o)   /* volume, mute, pan and playback rate onto the
     tl_audio_stream_rate(o->stream, (int)((int64_t)o->rate * o->rate_pm / 1000));
 }
 static uint64_t sl_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u; }
-/* Frames into the player's stream, as many as the mixer has room for now (none when it is full). With no stream (none
- * free, or the mixer was reset by a game switch) the pace a device would keep, so the game's callbacks still come. */
+/* The player's mixer stream: opened when it has something to play, given back after a second with nothing to play
+ * (sl_service), so a game that keeps dozens of effect players (cocos2d-x's OpenSL engine preloads one per effect) does
+ * not hold dozens of the mixer's 64 streams. */
+static bool sl_stream(slobj *o)
+{
+    if (o->stream >= 0 && tl_audio_stream_alive(o->stream)) return true;
+    o->stream = -1;
+    uint64_t now = sl_now_us();
+    if (o->open_try_us && now < o->open_try_us + 200000u) return false;   /* none free a moment ago: the clock paces it */
+    o->open_try_us = now;
+    o->stream = tl_audio_stream_open(o->rate, o->channels);
+    if (o->stream < 0) return false;
+    o->open_try_us = 0;
+    sl_apply(o);
+    tl_audio_stream_play(o->stream, o->state == 3);
+    return true;
+}
+static void sl_release(slobj *o) { if (o->stream >= 0) tl_audio_stream_close(o->stream); o->stream = -1; o->idle_us = 0; }
+/* Has everything written been heard? */
+static bool sl_drained(slobj *o) { return o->stream >= 0 ? tl_audio_stream_pending(o->stream) == 0 : sl_now_us() >= o->clock_us; }
+/* Frames into the player's stream, no more than about 60 ms ahead of what is heard, as a device's buffer: a buffer-queue
+ * callback then comes about when Android's would, and a game that stops or clears a player right after it cuts nothing
+ * that was never played. With no stream (none free, or the mixer was reset by a game switch) the pace a device would
+ * keep, so the game's callbacks still come. 0 when there is no room now. */
 static int sl_put(slobj *o, const int16_t *pcm, int frames, int rate)
 {
     if (frames <= 0) return 0;
     if (frames > 1024) frames = 1024;
-    if (o->stream >= 0) {
-        if (tl_audio_stream_alive(o->stream)) return tl_audio_stream_write(o->stream, pcm, frames, false);
-        o->stream = -1;
+    o->idle_us = 0;
+    if (sl_stream(o)) {
+        int mr = tl_audio_mixer_rate(), cap = mr * 60 / 1000, ahead = tl_audio_stream_pending(o->stream);
+        if (ahead >= cap) return 0;
+        int room = (int)((int64_t)(cap - ahead) * (rate > 0 ? rate : mr) / mr) + 64;
+        return tl_audio_stream_write(o->stream, pcm, frames < room ? frames : room, false);
     }
     uint64_t now = sl_now_us();
     if (!o->clock_us || o->clock_us + 200000u < now) o->clock_us = now;
@@ -2120,6 +2146,12 @@ static int sl_step(slobj *o)
         tl_audio_decoder_seek(o->dec, o->seek_req);
         o->dec_pos = o->seek_req; o->seek_req = -1; o->pend_n = o->pend_off = 0; o->eof = false;
     }
+    if (o->eof) {   /* all of it written: the end is reported once it has been heard (cocos2d-x stops the player then) */
+        if (!sl_drained(o)) return 0;
+        o->state = 2;   /* at its end a player pauses, and says so (SL_PLAYEVENT_HEADATEND) */
+        if (o->play_cb && (o->play_mask & 1)) { o->cb_due = true; o->cb_fn = o->play_cb; o->cb_a0 = o->play_itf; o->cb_a1 = o->play_ctx; o->cb_a2 = 1; }
+        return 1;
+    }
     if (o->pend_off >= o->pend_n) {
         int64_t end = o->dec_frames;
         if (o->loop && o->loop_end && o->loop_end != 0xFFFFFFFFu) {
@@ -2133,8 +2165,6 @@ static int sl_step(slobj *o)
         if (got <= 0) {
             if (o->loop) { o->seek_req = (int64_t)o->loop_start * o->rate / 1000; return 1; }
             o->eof = true;
-            o->state = 2;   /* at its end a player pauses, and says so (SL_PLAYEVENT_HEADATEND) */
-            if (o->play_cb && (o->play_mask & 1)) { o->cb_due = true; o->cb_fn = o->play_cb; o->cb_a0 = o->play_itf; o->cb_a1 = o->play_ctx; o->cb_a2 = 1; }
             return 1;
         }
         o->pend_n = got; o->pend_off = 0; o->dec_pos += got;
@@ -2169,6 +2199,15 @@ static void *sl_service(void *arg)
                 o->in_cb = false;
                 pthread_cond_broadcast(&g_sl_cbdone);
             }
+        }
+        uint64_t now = sl_now_us();
+        for (int k = 0; k < SL_MAXOBJ; k++) {   /* a stream a player has had nothing for since a second goes back to the mixer */
+            slobj *o = &g_slo[k];
+            if (!o->used || !o->player || o->stream < 0) continue;
+            bool idle = o->state == 1 || o->eof || (o->src == 1 && o->qn == 0) || (o->state == 2 && o->src != 2);
+            if (!idle) { o->idle_us = 0; continue; }
+            if (!o->idle_us) o->idle_us = now;
+            else if (now - o->idle_us > 1000000u && tl_audio_stream_pending(o->stream) == 0) sl_release(o);
         }
         if (!busy) {   /* the mixer is full or nothing plays: look again in 5 ms, or when a game call wakes us */
             struct timespec ts;
@@ -2347,7 +2386,7 @@ static void sl_realize(a32dyn_cpu *c, void *d)
                 tl_log_line("a32: OpenSL ES player %d: its file could not be decoded; it stays silent", (int)(o - g_slo));
             }
         }
-        if (o->src) { o->stream = tl_audio_stream_open(o->rate, o->channels); sl_apply(o); }
+        /* its mixer stream is opened when it has something to play (sl_stream) */
     }
     pthread_mutex_unlock(&g_sl_lk);
     c->r[0] = 0;
@@ -2402,14 +2441,15 @@ static void sl_set_play(a32dyn_cpu *c, void *d)
     slobj *o = sl_of(c->r[0]);
     if (o && o->player && st >= 1 && st <= 3 && st != o->state) {
         o->state = st;
-        if (st == 1) {   /* stopped: back to the start of what is queued, or of the file */
+        if (st == 1) {   /* stopped: back to the start of what is queued, or of the file; the stream goes back */
             o->gen++;
             if (o->src == 1 && o->qn) o->q[o->qhead].done = 0;
             if (o->src == 2) o->seek_req = 0;
             o->frames_out = 0;
-            if (o->stream >= 0) tl_audio_stream_flush(o->stream);
-        }
-        if (o->stream >= 0) tl_audio_stream_play(o->stream, st == 3);
+            sl_release(o);
+        } else if (o->stream >= 0) tl_audio_stream_play(o->stream, st == 3);
+        /* played again from its end, it starts over, as Android's do (cocos2d-x replays a finished effect so) */
+        if (st == 3 && o->src == 2 && o->eof) o->seek_req = 0;
         if (st == 3 && o->src) { o->clock_us = 0; sl_kick(); }
     }
     pthread_mutex_unlock(&g_sl_lk);

@@ -30,6 +30,8 @@ void tl_audio_set_paused(bool paused);
 int tl_audio_stream_open(int rate, int channels);
 int tl_audio_stream_write(int id, const int16_t *pcm, int frames, bool blocking);
 bool tl_audio_stream_alive(int id);   /* false once closed, or after a mixer reset */
+int tl_audio_stream_pending(int id);  /* frames queued and not yet played, at tl_audio_mixer_rate() */
+int tl_audio_mixer_rate(void);
 void tl_audio_stream_play(int id, bool playing);
 void tl_audio_stream_flush(int id);
 void tl_audio_stream_volume(int id, float l, float r);
