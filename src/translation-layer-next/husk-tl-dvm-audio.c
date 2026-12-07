@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "husk-tl-audio.h"
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-internal.h"
 
@@ -42,7 +43,7 @@ void tl_audio_install(void);
 
 #define OUT_RATE 44100
 #define BLOCK 512
-#define MAX_STREAMS 32
+#define MAX_STREAMS 64                             /* AudioTracks and the 32-bit games' OpenSL ES players */
 #define MAX_SAMPLES 1024
 #define MAX_VOICES 64
 #define RING (OUT_RATE / 4)                         /* a quarter second per stream */
@@ -509,3 +510,66 @@ dvm_native_fn tl_audio_native(const char *name, const char *sig)
     for (int i = 0; k_audio[i].name; i++) if (!strcmp(k_audio[i].name, name) && !strcmp(k_audio[i].sig, sig)) return k_audio[i].fn;
     return NULL;
 }
+
+/* ------------------------------------------------------------------ for native code: the 32-bit OpenSL ES players */
+
+/* husk-tl-arm32-libc.c plays OpenSL ES buffer queues and files through these streams, the same as AudioTrack. A write
+ * converts to the mixer's rate; a blocking one waits while the stream's ring is full, a non-blocking one takes what fits;
+ * it returns 0 once the stream is closed or the mixer was reset (an in-process game switch). The decoder takes its data, and frees it when closed or when it cannot
+ * read it. */
+int tl_audio_stream_open(int rate, int channels) { return stream_open(rate, channels); }
+int tl_audio_stream_write(int id, const int16_t *pcm, int frames, bool blocking) { return stream_write(id, pcm, frames, blocking); }
+bool tl_audio_stream_alive(int id)
+{
+    pthread_mutex_lock(&M.mu);
+    bool r = stream_slot(id) >= 0;
+    pthread_mutex_unlock(&M.mu);
+    return r;
+}
+void tl_audio_stream_play(int id, bool playing)
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    if (s) { s->playing = playing; pthread_cond_broadcast(&M.room); if (playing) pthread_cond_signal(&M.work); }
+    pthread_mutex_unlock(&M.mu);
+}
+void tl_audio_stream_flush(int id)
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    if (s) { s->count = 0; pthread_cond_broadcast(&M.room); }
+    pthread_mutex_unlock(&M.mu);
+}
+void tl_audio_stream_volume(int id, float l, float r)
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    if (s) { s->l = l; s->r = r; }
+    pthread_mutex_unlock(&M.mu);
+}
+void tl_audio_stream_rate(int id, int rate)   /* the input's rate: a playback-rate change resamples */
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    if (s && rate > 0) s->rate = rate;
+    pthread_mutex_unlock(&M.mu);
+}
+void tl_audio_stream_close(int id)
+{
+    pthread_mutex_lock(&M.mu);
+    stream *s = S(id);
+    if (s) { s->used = false; s->playing = false; s->count = 0; pthread_cond_broadcast(&M.room); }
+    pthread_mutex_unlock(&M.mu);
+}
+void *tl_audio_decoder_open(uint8_t *data, size_t len, int *rate, int *channels, int64_t *frames)
+{
+    decoder *d = data && len ? dec_open(data, len) : NULL;
+    if (!d) { free(data); return NULL; }
+    if (rate) *rate = d->rate;
+    if (channels) *channels = d->channels;
+    if (frames) *frames = d->frames;
+    return d;
+}
+int tl_audio_decoder_read(void *d, int16_t *pcm, int frames) { return d && frames > 0 ? dec_read((decoder *)d, pcm, frames) : 0; }
+void tl_audio_decoder_seek(void *d, int64_t frame) { if (d) dec_seek((decoder *)d, frame < 0 ? 0 : frame); }
+void tl_audio_decoder_close(void *d) { dec_close((decoder *)d); }

@@ -14,6 +14,7 @@
 #define _DARWIN_C_SOURCE
 #include "husk-tl-arm32-x.h"
 #include "husk-tl-arm32.h"
+#include "husk-tl-audio.h"
 #include "husk-tl-bionic.h"
 #include "husk-tl-ss2012-server.h"
 
@@ -40,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -1967,34 +1969,237 @@ static void x_gzseek(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); c->r[0] =
 static void x_gztell(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); c->r[0] = g ? (uint32_t)gztell(g) : (uint32_t)-1; }
 static void x_gzgets(a32dyn_cpu *c, void *d) { gzFile g = gz(c->r[0]); char *p = (char *)H(c->r[1]); c->r[0] = g && p && gzgets(g, p, (int)c->r[2]) ? c->r[1] : 0; }
 
-/* ------------------------------------------------------------------ OpenSL ES: silent */
+/* ------------------------------------------------------------------ OpenSL ES: players through Husk's mixer */
 
 /*
- * An engine that says yes to everything and plays nothing. Reporting OpenSL as unsupported is not enough: games
- * seldom check slCreateEngine's result and call through the object it should have returned. Every OpenSL object and
- * interface here is a guest block whose first word is its method table; the methods are import slots.
- * A buffer queue never calls back (nothing is played), so a game that refills from the callback just stops feeding it.
+ * OpenSL ES as 32-bit games use it: an engine, an output mix and audio players.
+ *
+ * A player that reads a buffer queue of PCM (SL_DATALOCATOR_BUFFERQUEUE, or Android's simple one) plays through a stream
+ * of Husk's mixer (husk-tl-dvm-audio.c, the one AudioTrack plays through). One OpenSL thread serves every player: it
+ * moves queued buffers into their streams as the mixer makes room (that paces the game) and, when a buffer is all in,
+ * calls the game's buffer-queue callback, as Android's audio callback thread does. One thread, not one per player: each
+ * host thread that runs guest code gets a Jit of its own, and a game can make dozens of players. OpenAL Soft (Flick
+ * Tennis) mixes in that callback; Football Heroes queues its effects.
+ * A player that reads a file (SL_DATALOCATOR_ANDROIDFD, an asset's descriptor, or a file URI) is decoded with the mixer's
+ * decoders (Ogg Vorbis, MP3, AAC, WAV) and can loop (SLSeekItf): Football Heroes PRO's music.
+ * Everything else (effects, 3D, MIDI, recording) still says yes and does nothing: games seldom check the results and call
+ * through the objects they should have been given.
+ *
+ * Every object and interface is a 16-byte guest block: [0] its method table (import slots), [4] a word the old silent
+ * methods kept state in, [8] the object's index + 1 (0: an object that is gone, whose methods do nothing), [12] unused.
  */
 static uint32_t data_block(uint32_t n);
 static struct { uint32_t guid; const char *name; } g_sl_iid[48];
 static int g_sl_niid;
 static pthread_mutex_t g_sl_lk = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_sl_obj_vt, g_sl_engine_vt, g_sl_play_vt, g_sl_bq_vt, g_sl_vol_vt, g_sl_rate_vt, g_sl_generic_vt;
+static uint32_t g_sl_obj_vt, g_sl_engine_vt, g_sl_play_vt, g_sl_bq_vt, g_sl_vol_vt, g_sl_rate_vt, g_sl_seek_vt, g_sl_generic_vt;
 
+#define SL_MAXOBJ 256
+#define SL_MAXQ 64
+typedef struct { int16_t *pcm; int frames, done; } slbuf;
+typedef struct {
+    bool used, player, quit, in_cb, eof;
+    uint32_t self;                         /* the object's own block */
+    struct { uint32_t guid, blk; } itf[16];
+    int nitf;
+    int src;                               /* 0 nothing to play, 1 a PCM buffer queue, 2 a decoded file */
+    int in_ch, channels, rate, bytes, fmt; /* the queue's PCM: fmt 0 signed, 1 unsigned, 2 float */
+    uint32_t state;                        /* SL_PLAYSTATE_STOPPED 1, PAUSED 2, PLAYING 3 */
+    uint32_t bq_cb, bq_ctx, bq_itf, play_cb, play_ctx, play_mask, play_itf;
+    slbuf q[SL_MAXQ];
+    int qhead, qn, qcap;
+    uint32_t played;
+    unsigned gen;                          /* bumped by Clear, stop and seek: a write in flight is dropped */
+    int stream;                            /* the mixer stream, -1 when there is none */
+    int16_t mb, pan;
+    bool mute, pan_on;
+    uint16_t rate_pm;
+    bool loop;
+    uint32_t loop_start, loop_end;         /* ms */
+    void *dec;
+    int64_t dec_frames, dec_pos, seek_req;
+    int16_t *pend;                         /* a file player's decoded frames not yet in the stream */
+    int pend_n, pend_off;
+    uint8_t *file;
+    size_t flen;
+    uint64_t frames_out;
+    uint64_t clock_us;                     /* with no stream: when the frames written so far would have played */
+    uint32_t cb_fn, cb_a0, cb_a1, cb_a2;   /* a callback that is due */
+    bool cb_due;
+} slobj;
+static slobj g_slo[SL_MAXOBJ];
+static pthread_t g_sl_th;
+static bool g_sl_running;
+static pthread_cond_t g_sl_wake = PTHREAD_COND_INITIALIZER, g_sl_cbdone = PTHREAD_COND_INITIALIZER;
+
+static slobj *sl_of(uint32_t itf)
+{
+    uint32_t k = itf ? ld32(itf + 8) : 0;
+    return k && k <= SL_MAXOBJ && g_slo[k - 1].used ? &g_slo[k - 1] : NULL;
+}
+static uint32_t sl_block(uint32_t vt, int k)
+{
+    uint32_t b = data_block(16);
+    if (b) { st32(b, vt); st32(b + 4, 0); st32(b + 8, k >= 0 ? (uint32_t)(k + 1) : 0); }
+    return b;
+}
+static int sl_new(bool player)   /* g_sl_lk held */
+{
+    for (int k = 0; k < SL_MAXOBJ; k++) {
+        slobj *o = &g_slo[k];
+        if (o->used) continue;
+        memset(o, 0, sizeof(*o));
+        o->self = sl_block(g_sl_obj_vt, k);
+        if (!o->self) return -1;
+        o->used = true; o->player = player; o->state = 1; o->stream = -1; o->rate_pm = 1000;
+        o->in_ch = o->channels = 2; o->rate = 44100; o->bytes = 2; o->seek_req = -1;
+        return k;
+    }
+    static atomic_int full;
+    if (!atomic_exchange(&full, 1)) tl_log_line("a32: OpenSL ES: more than %d objects at once; the rest are silent", SL_MAXOBJ);
+    return -1;
+}
+static void sl_apply(slobj *o)   /* volume, mute, pan and playback rate onto the stream */
+{
+    if (o->stream < 0) return;
+    float g = o->mute ? 0.0f : powf(10.0f, (float)o->mb / 2000.0f);
+    float p = o->pan_on ? (float)o->pan / 1000.0f : 0.0f;
+    tl_audio_stream_volume(o->stream, g * (p > 0 ? 1.0f - p : 1.0f), g * (p < 0 ? 1.0f + p : 1.0f));
+    tl_audio_stream_rate(o->stream, (int)((int64_t)o->rate * o->rate_pm / 1000));
+}
+static uint64_t sl_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u; }
+/* Frames into the player's stream, as many as the mixer has room for now (none when it is full). With no stream (none
+ * free, or the mixer was reset by a game switch) the pace a device would keep, so the game's callbacks still come. */
+static int sl_put(slobj *o, const int16_t *pcm, int frames, int rate)
+{
+    if (frames <= 0) return 0;
+    if (frames > 1024) frames = 1024;
+    if (o->stream >= 0) {
+        if (tl_audio_stream_alive(o->stream)) return tl_audio_stream_write(o->stream, pcm, frames, false);
+        o->stream = -1;
+    }
+    uint64_t now = sl_now_us();
+    if (!o->clock_us || o->clock_us + 200000u < now) o->clock_us = now;
+    if (o->clock_us > now + 60000u) return 0;   /* 60 ms ahead, as a small device buffer would be */
+    o->clock_us += (uint64_t)frames * 1000000u / (uint64_t)(rate > 0 ? rate : 44100);
+    return frames;
+}
+static void sl_finish(slobj *o)   /* g_sl_lk held: free what a destroyed player holds */
+{
+    for (int i = 0; i < SL_MAXQ; i++) { free(o->q[i].pcm); o->q[i].pcm = NULL; }
+    if (o->dec) tl_audio_decoder_close(o->dec);
+    o->dec = NULL;
+    free(o->file); o->file = NULL;
+    free(o->pend); o->pend = NULL;
+    if (o->stream >= 0) tl_audio_stream_close(o->stream);
+    o->stream = -1;
+    o->used = false;
+}
+/* One step of a playing player: some frames into its stream, or a buffer finished (its callback made due), or the file's
+ * end. 0 when it can do nothing now. g_sl_lk held. */
+static int sl_step(slobj *o)
+{
+    int rate = (int)((int64_t)o->rate * o->rate_pm / 1000), ch = o->channels;
+    if (o->src == 1) {
+        if (!o->qn) return 0;
+        slbuf *b = &o->q[o->qhead];
+        if (b->done < b->frames && b->pcm) {
+            int w = sl_put(o, b->pcm + (size_t)b->done * (size_t)ch, b->frames - b->done, rate);
+            if (w <= 0) return 0;
+            b->done += w;
+            o->frames_out += (uint64_t)w;
+            if (b->done < b->frames) return 1;
+        }
+        free(b->pcm); b->pcm = NULL;
+        o->qhead = (o->qhead + 1) % SL_MAXQ; o->qn--; o->played++;
+        if (o->bq_cb) { o->cb_due = true; o->cb_fn = o->bq_cb; o->cb_a0 = o->bq_itf; o->cb_a1 = o->bq_ctx; o->cb_a2 = 0; }   /* (caller, context) */
+        return 1;
+    }
+    if (o->src != 2 || !o->dec) return 0;
+    if (o->seek_req >= 0) {
+        tl_audio_decoder_seek(o->dec, o->seek_req);
+        o->dec_pos = o->seek_req; o->seek_req = -1; o->pend_n = o->pend_off = 0; o->eof = false;
+    }
+    if (o->pend_off >= o->pend_n) {
+        int64_t end = o->dec_frames;
+        if (o->loop && o->loop_end && o->loop_end != 0xFFFFFFFFu) {
+            int64_t e = (int64_t)o->loop_end * o->rate / 1000;
+            if (e > 0 && (end <= 0 || e < end)) end = e;
+        }
+        int want = 2048;
+        if (end > 0 && o->dec_pos + want > end) want = (int)(end - o->dec_pos);
+        if (!o->pend) o->pend = malloc(2048 * 2 * sizeof(int16_t));
+        int got = !o->eof && want > 0 && o->pend ? tl_audio_decoder_read(o->dec, o->pend, want) : 0;
+        if (got <= 0) {
+            if (o->loop) { o->seek_req = (int64_t)o->loop_start * o->rate / 1000; return 1; }
+            o->eof = true;
+            o->state = 2;   /* at its end a player pauses, and says so (SL_PLAYEVENT_HEADATEND) */
+            if (o->play_cb && (o->play_mask & 1)) { o->cb_due = true; o->cb_fn = o->play_cb; o->cb_a0 = o->play_itf; o->cb_a1 = o->play_ctx; o->cb_a2 = 1; }
+            return 1;
+        }
+        o->pend_n = got; o->pend_off = 0; o->dec_pos += got;
+    }
+    int w = sl_put(o, o->pend + (size_t)o->pend_off * (size_t)ch, o->pend_n - o->pend_off, rate);
+    if (w <= 0) return 0;
+    o->pend_off += w;
+    o->frames_out += (uint64_t)w;
+    return 1;
+}
+static void *sl_service(void *arg)
+{
+    (void)arg;
+#if defined(__APPLE__)
+    pthread_setname_np("husk-opensl");
+#endif
+    pthread_mutex_lock(&g_sl_lk);
+    for (;;) {
+        bool busy = false;
+        for (int k = 0; k < SL_MAXOBJ; k++) {
+            slobj *o = &g_slo[k];
+            for (int pass = 0; pass < 16 && o->used && o->player && !o->quit && o->state == 3; pass++) {
+                if (!sl_step(o)) break;
+                busy = true;
+                if (!o->cb_due) continue;
+                uint32_t fn = o->cb_fn, a0 = o->cb_a0, a1 = o->cb_a1, a2 = o->cb_a2;
+                o->cb_due = false;
+                o->in_cb = true;
+                pthread_mutex_unlock(&g_sl_lk);
+                tl_a32_call(fn, a0, a1, a2, 0);   /* slBufferQueueCallback(caller, context), slPlayCallback(caller, context, event) */
+                pthread_mutex_lock(&g_sl_lk);
+                o->in_cb = false;
+                pthread_cond_broadcast(&g_sl_cbdone);
+            }
+        }
+        if (!busy) {   /* the mixer is full or nothing plays: look again in 5 ms, or when a game call wakes us */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 5000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_sl_wake, &g_sl_lk, &ts);
+        }
+    }
+    return NULL;
+}
+static void sl_kick(void)   /* g_sl_lk held: something to play; start the OpenSL thread the first time */
+{
+    if (!g_sl_running) {
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 1u << 20);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&g_sl_th, &at, sl_service, NULL) == 0) g_sl_running = true;
+        pthread_attr_destroy(&at);
+    }
+    pthread_cond_broadcast(&g_sl_wake);
+}
+
+/* the methods that keep no state, as before */
 static void sl_ok(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
 static void sl_out0(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); c->r[0] = 0; }                     /* Get*(self, *out) */
 static void sl_out00(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); st32(c->r[2], 0); c->r[0] = 0; }  /* Get*(self, *a, *b) */
 static void sl_obj_state(a32dyn_cpu *c, void *d) { st32(c->r[1], 2); c->r[0] = 0; }               /* SL_OBJECT_STATE_REALIZED */
-static void sl_duration(a32dyn_cpu *c, void *d) { st32(c->r[1], 0xFFFFFFFFu); c->r[0] = 0; }       /* SL_TIME_UNKNOWN */
-static void sl_bq_state(a32dyn_cpu *c, void *d) { st32(c->r[1], 0); st32(c->r[1] + 4, 0); c->r[0] = 0; }
-static void sl_set_play(a32dyn_cpu *c, void *d) { st32(c->r[0] + 4, c->r[1]); c->r[0] = 0; }      /* kept in the interface */
-static void sl_get_play(a32dyn_cpu *c, void *d) { uint32_t s = ld32(c->r[0] + 4); st32(c->r[1], s ? s : 1); c->r[0] = 0; }
-
-/* SLPlaybackRateItf: a real range (0.5x..2x), so games that clamp to it don't see a maximum of 0 */
-static void sl_set_rate(a32dyn_cpu *c, void *d) { st32(c->r[0] + 4, c->r[1] & 0xffff); c->r[0] = 0; }
-static void sl_get_rate(a32dyn_cpu *c, void *d) { uint32_t r = ld32(c->r[0] + 4); st16(c->r[1], (uint16_t)(r ? r : 1000)); c->r[0] = 0; }
 static void sl_rate_caps(a32dyn_cpu *c, void *d) { st32(c->r[2], 0x2); c->r[0] = 0; }     /* GetCapabilitiesOfRate: NOPITCHCORAUDIO */
-static void sl_rate_range(a32dyn_cpu *c, void *d)   /* GetRateRange(self, index, *min, *max, *step, *caps) */
+static void sl_rate_range(a32dyn_cpu *c, void *d)   /* GetRateRange(self, index, *min, *max, *step, *caps): 0.5x..2x */
 {
     if (c->r[1] != 0) { c->r[0] = 2; return; }     /* SL_RESULT_PARAMETER_INVALID: one range */
     st16(c->r[2], 500); st16(c->r[3], 2000);
@@ -2003,6 +2208,7 @@ static void sl_rate_range(a32dyn_cpu *c, void *d)   /* GetRateRange(self, index,
     if (caps) st32(caps, 0x2);
     c->r[0] = 0;
 }
+
 static uint32_t sl_table(const char *const *names, int n)
 {
     uint32_t vt = data_block(4u * (uint32_t)n);
@@ -2014,26 +2220,29 @@ static void sl_tables(void)
     if (g_sl_obj_vt) return;
     static const char *const obj[] = {   /* Realize Resume GetState GetInterface RegisterCallback AbortAsyncOperation Destroy
                                             SetPriority GetPriority SetLossOfControlInterfaces */
-        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_obj_state", "__husk_sl_get_itf", "__husk_sl_ok", "__husk_sl_ok",
-        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_out00", "__husk_sl_ok" };
+        "__husk_sl_realize", "__husk_sl_ok", "__husk_sl_obj_state", "__husk_sl_get_itf", "__husk_sl_ok", "__husk_sl_ok",
+        "__husk_sl_destroy", "__husk_sl_ok", "__husk_sl_out00", "__husk_sl_ok" };
     static const char *const eng[] = {   /* Create LEDDevice VibraDevice AudioPlayer AudioRecorder MidiPlayer Listener
                                             3DGroup OutputMix MetadataExtractor ExtensionObject; Query*; IsExtensionSupported */
-        "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create",
+        "__husk_sl_create", "__husk_sl_create", "__husk_sl_player", "__husk_sl_create", "__husk_sl_create",
         "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create", "__husk_sl_create",
         "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
     static const char *const play[] = {  /* SetPlayState GetPlayState GetDuration GetPosition RegisterCallback
                                             SetCallbackEventsMask GetCallbackEventsMask SetMarkerPosition ClearMarkerPosition
                                             GetMarkerPosition SetPositionUpdatePeriod GetPositionUpdatePeriod */
-        "__husk_sl_set_play", "__husk_sl_get_play", "__husk_sl_duration", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_ok",
-        "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+        "__husk_sl_set_play", "__husk_sl_get_play", "__husk_sl_duration", "__husk_sl_position", "__husk_sl_play_cb",
+        "__husk_sl_play_mask", "__husk_sl_play_getmask", "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok",
+        "__husk_sl_out0" };
     static const char *const bq[] = {    /* Enqueue Clear GetState RegisterCallback */
-        "__husk_sl_ok", "__husk_sl_ok", "__husk_sl_bq_state", "__husk_sl_ok" };
+        "__husk_sl_bq_enqueue", "__husk_sl_bq_clear", "__husk_sl_bq_state", "__husk_sl_bq_cb" };
     static const char *const vol[] = {   /* SetVolumeLevel GetVolumeLevel GetMaxVolumeLevel SetMute GetMute
                                             EnableStereoPosition IsEnabledStereoPosition SetStereoPosition GetStereoPosition */
-        "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_ok",
-        "__husk_sl_out0", "__husk_sl_ok", "__husk_sl_out0" };
+        "__husk_sl_vol_set", "__husk_sl_vol_get", "__husk_sl_vol_max", "__husk_sl_vol_mute", "__husk_sl_vol_getmute",
+        "__husk_sl_vol_pan_on", "__husk_sl_vol_getpan_on", "__husk_sl_vol_pan", "__husk_sl_vol_getpan" };
     static const char *const rate[] = {  /* SetRate GetRate SetPropertyConstraints GetProperties GetCapabilitiesOfRate GetRateRange */
         "__husk_sl_set_rate", "__husk_sl_get_rate", "__husk_sl_ok", "__husk_sl_out0", "__husk_sl_rate_caps", "__husk_sl_rate_range" };
+    static const char *const seek[] = {  /* SetPosition SetLoop GetLoop */
+        "__husk_sl_seek", "__husk_sl_set_loop", "__husk_sl_get_loop" };
     static const char *gen[32];
     for (int i = 0; i < 32; i++) gen[i] = "__husk_sl_ok";
     g_sl_engine_vt = sl_table(eng, 15);
@@ -2041,43 +2250,312 @@ static void sl_tables(void)
     g_sl_bq_vt = sl_table(bq, 4);
     g_sl_vol_vt = sl_table(vol, 9);
     g_sl_rate_vt = sl_table(rate, 6);
+    g_sl_seek_vt = sl_table(seek, 3);
     g_sl_generic_vt = sl_table(gen, 32);
     g_sl_obj_vt = sl_table(obj, 10);
 }
-static uint32_t sl_block(uint32_t vt)
-{
-    uint32_t b = data_block(16);
-    if (b) { st32(b, vt); st32(b + 4, 0); }
-    return b;
-}
-static void sl_create(a32dyn_cpu *c, void *d)
+
+/* objects */
+static void sl_create(a32dyn_cpu *c, void *d)   /* Engine::Create*(self, SLObjectItf *out, ...): an object with no sound */
 {
     pthread_mutex_lock(&g_sl_lk);
     sl_tables();
-    st32(c->r[1], sl_block(g_sl_obj_vt));
+    int k = sl_new(false);
+    st32(c->r[1], k >= 0 ? g_slo[k].self : sl_block(g_sl_obj_vt, -1));
     pthread_mutex_unlock(&g_sl_lk);
     c->r[0] = 0;
 }
-static void sl_get_itf(a32dyn_cpu *c, void *d)
+static uint8_t *sl_read_fd(int fd, int64_t off, int64_t len, size_t *n)
+{
+    struct stat st;
+    if (len < 0) { if (fstat(fd, &st) != 0 || st.st_size <= off) return NULL; len = st.st_size - off; }
+    if (len <= 0 || len > (256 << 20)) return NULL;
+    uint8_t *b = malloc((size_t)len);
+    size_t got = 0;
+    while (b && got < (size_t)len) {
+        ssize_t r = pread(fd, b + got, (size_t)len - got, (off_t)(off + (int64_t)got));
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    if (!got) { free(b); return NULL; }
+    *n = got;
+    return b;
+}
+/* Engine::CreateAudioPlayer(self, SLObjectItf *out, SLDataSource *src, SLDataSink *sink, n, ids, required) */
+static void sl_player(a32dyn_cpu *c, void *d)
+{
+    uint32_t src = c->r[2];
+    uint32_t loc = src ? ld32(src) : 0, fmt = src ? ld32(src + 4) : 0, lt = loc ? ld32(loc) : 0;
+    pthread_mutex_lock(&g_sl_lk);
+    sl_tables();
+    int k = sl_new(true);
+    if (k < 0) { st32(c->r[1], sl_block(g_sl_obj_vt, -1)); pthread_mutex_unlock(&g_sl_lk); c->r[0] = 0; return; }
+    slobj *o = &g_slo[k];
+    const char *what = "nothing it can play";
+    if (lt == 6 || lt == 0x800007BDu) {   /* SL_DATALOCATOR_BUFFERQUEUE, SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE */
+        uint32_t nb = ld32(loc + 4);
+        o->qcap = nb < 1 ? 1 : nb > SL_MAXQ ? SL_MAXQ : (int)nb;
+        uint32_t ft = fmt ? ld32(fmt) : 0;
+        if (ft == 2 || ft == 4) {          /* SL_DATAFORMAT_PCM; Android's PCM_EX (rate in Hz, a representation) */
+            uint32_t ch = ld32(fmt + 4), sr = ld32(fmt + 8), bits = ld32(fmt + 12), cont = ld32(fmt + 16);
+            o->in_ch = ch < 1 ? 1 : (int)ch;
+            o->channels = o->in_ch >= 2 ? 2 : 1;
+            o->rate = (int)(sr >= 1000000 ? sr / 1000 : sr);   /* milliHz (SL_SAMPLINGRATE_44_1); some pass Hz */
+            if (o->rate < 1000 || o->rate > 192000) o->rate = 44100;
+            uint32_t b = cont ? cont : bits;
+            o->bytes = b == 8 ? 1 : b == 24 ? 3 : b == 32 ? 4 : 2;
+            o->fmt = o->bytes == 1 ? 1 : 0;
+            if (ft == 4 && ld32(fmt + 28) == 3) o->fmt = 2;
+            o->src = 1;
+            what = "a PCM buffer queue";
+        }
+    } else if (lt == 0x800007BCu) {       /* SL_DATALOCATOR_ANDROIDFD { type, fd, int64 offset, int64 length } */
+        int64_t off = (int64_t)((uint64_t)ld32(loc + 8) | ((uint64_t)ld32(loc + 12) << 32));
+        int64_t len = (int64_t)((uint64_t)ld32(loc + 16) | ((uint64_t)ld32(loc + 20) << 32));
+        o->file = sl_read_fd((int)ld32(loc + 4), off, len, &o->flen);   /* now: the game may close the descriptor */
+        if (o->file) { o->src = 2; what = "a file (descriptor)"; }
+    } else if (lt == 1) {                 /* SL_DATALOCATOR_URI { type, char *uri } */
+        const char *u = S(ld32(loc + 4));
+        if (u && !strncmp(u, "file://", 7)) u += 7;
+        char b[1100];
+        const char *h = u ? tl_path_resolve(u, b, sizeof(b)) : NULL;
+        int fd = h ? open(h, O_RDONLY) : -1;
+        if (fd >= 0) { o->file = sl_read_fd(fd, 0, -1, &o->flen); close(fd); }
+        if (o->file) { o->src = 2; what = "a file"; }
+    }
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) < 12)
+        tl_log_line("a32: OpenSL ES player %d: %s%s", k, what,
+                    o->src == 1 ? (o->fmt == 2 ? " (float)" : o->bytes == 1 ? " (8-bit)" : "") : "");
+    st32(c->r[1], o->self);
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_realize(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o && o->player && o->src && o->stream < 0) {
+        if (o->src == 2 && o->file && !o->dec) {
+            int rate = 0, ch = 0; int64_t fr = 0;
+            o->dec = tl_audio_decoder_open(o->file, o->flen, &rate, &ch, &fr);   /* takes the bytes */
+            o->file = NULL;
+            if (o->dec && rate > 0 && ch > 0) { o->rate = rate; o->channels = ch; o->dec_frames = fr; }
+            else {
+                if (o->dec) tl_audio_decoder_close(o->dec);
+                o->dec = NULL; o->src = 0;
+                tl_log_line("a32: OpenSL ES player %d: its file could not be decoded; it stays silent", (int)(o - g_slo));
+            }
+        }
+        if (o->src) { o->stream = tl_audio_stream_open(o->rate, o->channels); sl_apply(o); }
+    }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_destroy(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o && c->r[0] == o->self) {
+        st32(o->self + 8, 0);   /* its interfaces now name nothing: calls through them do nothing */
+        for (int i = 0; i < o->nitf; i++) st32(o->itf[i].blk + 8, 0);
+        o->quit = true;
+        /* as on Android, Destroy waits for a callback of this player in progress -- unless it is called from that callback */
+        while (o->in_cb && !(g_sl_running && pthread_equal(g_sl_th, pthread_self()))) pthread_cond_wait(&g_sl_cbdone, &g_sl_lk);
+        sl_finish(o);
+    }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_get_itf(a32dyn_cpu *c, void *d)   /* Object::GetInterface(self, iid, void *out) */
 {
     pthread_mutex_lock(&g_sl_lk);
     sl_tables();
+    uint32_t guid = c->r[1];
     const char *nm = "";
-    for (int i = 0; i < g_sl_niid; i++) if (g_sl_iid[i].guid == c->r[1]) { nm = g_sl_iid[i].name; break; }
+    for (int i = 0; i < g_sl_niid; i++) if (g_sl_iid[i].guid == guid) { nm = g_sl_iid[i].name; break; }
     uint32_t vt = g_sl_generic_vt;
     if (!strcmp(nm, "SL_IID_ENGINE")) vt = g_sl_engine_vt;
     else if (!strcmp(nm, "SL_IID_PLAY")) vt = g_sl_play_vt;
     else if (strstr(nm, "BUFFERQUEUE")) vt = g_sl_bq_vt;
     else if (!strcmp(nm, "SL_IID_VOLUME")) vt = g_sl_vol_vt;
     else if (!strcmp(nm, "SL_IID_PLAYBACKRATE")) vt = g_sl_rate_vt;
-    st32(c->r[2], sl_block(vt));
+    else if (!strcmp(nm, "SL_IID_SEEK")) vt = g_sl_seek_vt;
+    slobj *o = sl_of(c->r[0]);
+    uint32_t blk = 0;
+    for (int i = 0; o && i < o->nitf; i++) if (o->itf[i].guid == guid) blk = o->itf[i].blk;
+    if (!blk) {
+        blk = sl_block(vt, o ? (int)(o - g_slo) : -1);
+        if (o && blk && o->nitf < 16) { o->itf[o->nitf].guid = guid; o->itf[o->nitf].blk = blk; o->nitf++; }
+    }
+    st32(c->r[2], blk);
     pthread_mutex_unlock(&g_sl_lk);
     c->r[0] = 0;
 }
-static void x_slCreateEngine(a32dyn_cpu *c, void *d)
+
+/* SLPlayItf */
+static void sl_set_play(a32dyn_cpu *c, void *d)
+{
+    uint32_t st = c->r[1];
+    pthread_mutex_lock(&g_sl_lk);
+    st32(c->r[0] + 4, st);
+    slobj *o = sl_of(c->r[0]);
+    if (o && o->player && st >= 1 && st <= 3 && st != o->state) {
+        o->state = st;
+        if (st == 1) {   /* stopped: back to the start of what is queued, or of the file */
+            o->gen++;
+            if (o->src == 1 && o->qn) o->q[o->qhead].done = 0;
+            if (o->src == 2) o->seek_req = 0;
+            o->frames_out = 0;
+            if (o->stream >= 0) tl_audio_stream_flush(o->stream);
+        }
+        if (o->stream >= 0) tl_audio_stream_play(o->stream, st == 3);
+        if (st == 3 && o->src) { o->clock_us = 0; sl_kick(); }
+    }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_get_play(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    uint32_t s = o && o->player ? o->state : ld32(c->r[0] + 4);
+    pthread_mutex_unlock(&g_sl_lk);
+    st32(c->r[1], s ? s : 1);
+    c->r[0] = 0;
+}
+static void sl_duration(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    uint32_t ms = o && o->src == 2 && o->dec_frames > 0 && o->rate > 0 ? (uint32_t)(o->dec_frames * 1000 / o->rate) : 0xFFFFFFFFu;   /* SL_TIME_UNKNOWN */
+    pthread_mutex_unlock(&g_sl_lk);
+    st32(c->r[1], ms);
+    c->r[0] = 0;
+}
+static void sl_position(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    uint32_t ms = 0;
+    if (o && o->rate > 0) ms = (uint32_t)((o->src == 2 ? (uint64_t)o->dec_pos : o->frames_out) * 1000 / (uint64_t)o->rate);
+    pthread_mutex_unlock(&g_sl_lk);
+    st32(c->r[1], ms);
+    c->r[0] = 0;
+}
+static void sl_play_cb(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o) { o->play_cb = c->r[1]; o->play_ctx = c->r[2]; o->play_itf = c->r[0]; }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_play_mask(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o) o->play_mask = c->r[1];
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_play_getmask(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    uint32_t m = o ? o->play_mask : 0;
+    pthread_mutex_unlock(&g_sl_lk);
+    st32(c->r[1], m);
+    c->r[0] = 0;
+}
+
+/* SLBufferQueueItf / SLAndroidSimpleBufferQueueItf */
+static void sl_bq_enqueue(a32dyn_cpu *c, void *d)   /* Enqueue(self, const void *buffer, size) */
+{
+    uint32_t buf = c->r[1], size = c->r[2], r = 0;
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o && o->player && o->src == 1) {
+        if (o->qn >= o->qcap) r = 7;   /* SL_RESULT_BUFFER_INSUFFICIENT */
+        else {
+            int bpf = o->bytes * o->in_ch, frames = bpf > 0 ? (int)(size / (uint32_t)bpf) : 0, ch = o->channels;
+            const uint8_t *s = H(buf);
+            int16_t *pcm = frames > 0 && s ? malloc((size_t)frames * (size_t)ch * sizeof(int16_t)) : NULL;
+            if (!pcm) frames = 0;
+            for (int f = 0; f < frames; f++)
+                for (int k = 0; k < ch; k++) {
+                    const uint8_t *p = s + (size_t)f * (size_t)bpf + (size_t)k * (size_t)o->bytes;
+                    int16_t v;
+                    if (o->bytes == 1) v = (int16_t)((p[0] - 128) << 8);
+                    else if (o->bytes == 2) v = (int16_t)(p[0] | (p[1] << 8));
+                    else if (o->bytes == 3) v = (int16_t)(p[1] | (p[2] << 8));
+                    else if (o->fmt == 2) { float x; memcpy(&x, p, 4); x = x > 1.0f ? 1.0f : x < -1.0f ? -1.0f : x; v = (int16_t)(x * 32767.0f); }
+                    else v = (int16_t)(p[2] | (p[3] << 8));
+                    pcm[(size_t)f * (size_t)ch + (size_t)k] = v;
+                }
+            slbuf *b = &o->q[(o->qhead + o->qn) % SL_MAXQ];
+            b->pcm = pcm; b->frames = frames; b->done = 0;
+            o->qn++;
+            if (o->state == 3) sl_kick();
+        }
+    }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = r;
+}
+static void sl_bq_clear(a32dyn_cpu *c, void *d)
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o && o->player) {
+        for (int i = 0; i < o->qn; i++) { slbuf *b = &o->q[(o->qhead + i) % SL_MAXQ]; free(b->pcm); b->pcm = NULL; }
+        o->qn = 0; o->gen++;
+        if (o->stream >= 0) tl_audio_stream_flush(o->stream);
+    }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+static void sl_bq_state(a32dyn_cpu *c, void *d)   /* GetState(self, { count, playIndex }) */
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    uint32_t n = o ? (uint32_t)o->qn : 0, idx = o ? o->played : 0;
+    pthread_mutex_unlock(&g_sl_lk);
+    st32(c->r[1], n); st32(c->r[1] + 4, idx);
+    c->r[0] = 0;
+}
+static void sl_bq_cb(a32dyn_cpu *c, void *d)   /* RegisterCallback(self, callback, context) */
+{
+    pthread_mutex_lock(&g_sl_lk);
+    slobj *o = sl_of(c->r[0]);
+    if (o) { o->bq_cb = c->r[1]; o->bq_ctx = c->r[2]; o->bq_itf = c->r[0]; }
+    pthread_mutex_unlock(&g_sl_lk);
+    c->r[0] = 0;
+}
+
+/* SLVolumeItf: SLmillibel and SLpermille are 16-bit */
+#define SL_VOL(nm, body) static void nm(a32dyn_cpu *c, void *d) { pthread_mutex_lock(&g_sl_lk); slobj *o = sl_of(c->r[0]); (void)o; body; pthread_mutex_unlock(&g_sl_lk); c->r[0] = 0; }
+SL_VOL(sl_vol_set, if (o) { int16_t mb = (int16_t)c->r[1]; o->mb = mb > 0 ? 0 : mb; sl_apply(o); })
+SL_VOL(sl_vol_get, st16(c->r[1], (uint16_t)(o ? o->mb : 0)))
+SL_VOL(sl_vol_max, st16(c->r[1], 0))
+SL_VOL(sl_vol_mute, if (o) { o->mute = c->r[1] != 0; sl_apply(o); })
+SL_VOL(sl_vol_getmute, st32(c->r[1], o && o->mute ? 1 : 0))
+SL_VOL(sl_vol_pan_on, if (o) { o->pan_on = c->r[1] != 0; sl_apply(o); })
+SL_VOL(sl_vol_getpan_on, st32(c->r[1], o && o->pan_on ? 1 : 0))
+SL_VOL(sl_vol_pan, if (o) { int16_t p = (int16_t)c->r[1]; o->pan = p > 1000 ? 1000 : p < -1000 ? -1000 : p; sl_apply(o); })
+SL_VOL(sl_vol_getpan, st16(c->r[1], (uint16_t)(o ? o->pan : 0)))
+/* SLPlaybackRateItf: 0.5x..2x, by resampling (pitch moves with it, as Android's NOPITCHCORAUDIO) */
+SL_VOL(sl_set_rate, st32(c->r[0] + 4, c->r[1] & 0xffff); if (o) { int16_t r = (int16_t)c->r[1]; o->rate_pm = (uint16_t)(r < 500 ? 500 : r > 2000 ? 2000 : r); sl_apply(o); })
+SL_VOL(sl_get_rate, st16(c->r[1], (uint16_t)(o ? o->rate_pm : (ld32(c->r[0] + 4) ? ld32(c->r[0] + 4) : 1000))))
+/* SLSeekItf: SetPosition(self, ms, mode), SetLoop(self, on, start ms, end ms), GetLoop(self, *on, *start, *end) */
+SL_VOL(sl_seek, if (o && o->src == 2) { o->seek_req = (int64_t)c->r[1] * o->rate / 1000; o->gen++; if (o->stream >= 0) tl_audio_stream_flush(o->stream); if (o->state == 3) sl_kick(); })
+SL_VOL(sl_set_loop, if (o) { o->loop = c->r[1] != 0; o->loop_start = c->r[2]; o->loop_end = c->r[3]; })
+SL_VOL(sl_get_loop, st32(c->r[1], o && o->loop ? 1 : 0); st32(c->r[2], o ? o->loop_start : 0); st32(c->r[3], o ? o->loop_end : 0xFFFFFFFFu))
+#undef SL_VOL
+
+static void x_slCreateEngine(a32dyn_cpu *c, void *d)   /* slCreateEngine(SLObjectItf *out, ...) */
 {
     static atomic_int said;
-    if (!atomic_exchange(&said, 1)) tl_log_line("a32: OpenSL ES engine made (silent: no sound yet)");
+    if (!atomic_exchange(&said, 1)) tl_log_line("a32: OpenSL ES engine made (players play through Husk's mixer)");
     sl_create(&(a32dyn_cpu){ .r = { 0, c->r[0] } }, NULL);
     c->r[0] = 0;
 }
@@ -2287,7 +2765,7 @@ static glent g_gl[] = {
     { "glFramebufferTexture2D", "viiiii" }, { "glGenerateMipmap", "vi" }, { "glGenFramebuffers", "vip" },
     { "glGenRenderbuffers", "vip" }, { "glGetActiveAttrib", "viiipppp" }, { "glGetActiveUniform", "viiipppp" },
     { "glGetAttribLocation", "iip" }, { "glGetProgramiv", "viip" }, { "glGetProgramInfoLog", "viipp" },
-    { "glGetShaderiv", "viip" }, { "glGetShaderInfoLog", "viipp" }, { "glGetUniformLocation", "iip" },
+    { "glGetShaderiv", "viip" }, { "glGetAttachedShaders", "viipp" }, { "glGetShaderInfoLog", "viipp" }, { "glGetUniformLocation", "iip" },
     { "glGetBufferParameteriv", "viip" }, { "glGetFramebufferAttachmentParameteriv", "viiip" },
     { "glGetShaderPrecisionFormat", "viipp" }, { "glGetVertexAttribiv", "viip" }, { "glIsProgram", "bi" },
     { "glIsShader", "bi" }, { "glIsFramebuffer", "bi" }, { "glLinkProgram", "vi" }, { "glReleaseShaderCompiler", "v" },
@@ -2849,6 +3327,441 @@ static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d) { c->r[0] = (uint3
 #undef HOSTFN
 #undef HP
 
+/* ------------------------------------------------------------------ for armeabi games built with gnustl and boost (Cartoon Wars: Blade, Flick Tennis) */
+
+/* funopen(cookie, read, write, seek, close): a FILE over the game's own functions. Cartoon Wars opens every asset this
+ * way (android_fopen: funopen over AAsset_read / AAsset_seek / AAsset_close), so without it the game opens nothing. The
+ * host's funopen calls these, and they call the game's with a guest buffer. bionic's fpos_t is 32 bits. */
+#if defined(__APPLE__)
+typedef struct { uint32_t cookie, rd, wr, sk, cl, buf; } gfun;
+#define GFUN_BUF 32768u
+static int gfun_read(void *u, char *b, int n)
+{
+    gfun *g = u;
+    if (!g->rd) { errno = EBADF; return -1; }
+    if (n <= 0) return 0;
+    uint32_t want = (uint32_t)n < GFUN_BUF ? (uint32_t)n : GFUN_BUF;
+    int32_t r = tl_a32_call(g->rd, g->cookie, g->buf, want, 0);
+    if (r > 0) memcpy(b, H(g->buf), (size_t)(r > (int32_t)want ? (int32_t)want : r));
+    return r < 0 ? -1 : (r > (int32_t)want ? (int)want : r);
+}
+static int gfun_write(void *u, const char *b, int n)
+{
+    gfun *g = u;
+    if (!g->wr) { errno = EBADF; return -1; }
+    int done = 0;
+    while (done < n) {
+        uint32_t k = (uint32_t)(n - done) < GFUN_BUF ? (uint32_t)(n - done) : GFUN_BUF;
+        memcpy(H(g->buf), b + done, k);
+        int32_t r = tl_a32_call(g->wr, g->cookie, g->buf, k, 0);
+        if (r <= 0) return done ? done : -1;
+        done += r;
+    }
+    return done;
+}
+static fpos_t gfun_seek(void *u, fpos_t off, int whence)
+{
+    gfun *g = u;
+    if (!g->sk) { errno = ESPIPE; return -1; }
+    return (fpos_t)tl_a32_call(g->sk, g->cookie, (uint32_t)(int32_t)off, (uint32_t)whence, 0);
+}
+static int gfun_close(void *u)
+{
+    gfun *g = u;
+    int r = g->cl ? (int)tl_a32_call(g->cl, g->cookie, 0, 0, 0) : 0;
+    if (g->buf) a32x_free(g->buf);
+    free(g);
+    return r;
+}
+static void x_funopen(a32dyn_cpu *c, void *d)
+{
+    gfun *g = calloc(1, sizeof(*g));
+    if (g) { g->cookie = c->r[0]; g->rd = c->r[1]; g->wr = c->r[2]; g->sk = c->r[3]; g->cl = ARG(c, 4); g->buf = a32x_malloc(GFUN_BUF); }
+    FILE *f = g && g->buf ? funopen(g, g->rd ? gfun_read : NULL, g->wr ? gfun_write : NULL, gfun_seek, gfun_close) : NULL;
+    if (!f) {
+        if (g) { if (g->buf) a32x_free(g->buf); free(g); }
+        set_errno(ENOMEM); c->r[0] = 0; return;
+    }
+    c->r[0] = guest_file(f);
+}
+#else
+static void x_funopen(a32dyn_cpu *c, void *d) { set_errno(ENOSYS); c->r[0] = 0; }
+#endif
+
+/* syscall(): what gnustl and gabi++ ask the kernel for directly. futex() backs their C++ static-local guard
+ * (__cxa_guard_acquire) and call_once: a wait on a word of guest memory, kept here in buckets by address. A woken
+ * waiter re-checks the word, as futex callers do, so a wake of a neighbour in the same bucket is harmless. */
+#define FUTEX_BUCKETS 64
+static struct { pthread_mutex_t m; pthread_cond_t cv; int waiters; } g_futex[FUTEX_BUCKETS];
+static pthread_once_t g_futex_once = PTHREAD_ONCE_INIT;
+static void futex_init(void)
+{
+    for (int i = 0; i < FUTEX_BUCKETS; i++) { pthread_mutex_init(&g_futex[i].m, NULL); pthread_cond_init(&g_futex[i].cv, NULL); g_futex[i].waiters = 0; }
+}
+static uint32_t guest_futex(uint32_t addr, uint32_t op, uint32_t val, uint32_t tsva)
+{
+    pthread_once(&g_futex_once, futex_init);
+    uint32_t *w = (uint32_t *)(void *)H(addr);
+    int cmd = (int)(op & 0x7f);   /* FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256) aside */
+    if (!w || (addr & 3)) { set_errno(EINVAL); return (uint32_t)-1; }
+    unsigned b = (addr >> 2) % FUTEX_BUCKETS;
+    if (cmd == 0 || cmd == 9) {   /* FUTEX_WAIT (relative timeout), FUTEX_WAIT_BITSET (absolute) */
+        struct timespec dl;
+        bool timed = tsva != 0;
+        if (timed) {
+            struct timespec ts = { (time_t)(int32_t)ld32(tsva), (long)(int32_t)ld32(tsva + 4) }, now;
+            clock_gettime(CLOCK_REALTIME, &now);
+            if (cmd == 9) {
+                if (op & 256) dl = ts;
+                else {   /* an absolute CLOCK_MONOTONIC time: as much later on the real-time clock */
+                    struct timespec mono; clock_gettime(CLOCK_MONOTONIC, &mono);
+                    int64_t ns = ((int64_t)ts.tv_sec - mono.tv_sec) * 1000000000LL + (ts.tv_nsec - mono.tv_nsec);
+                    if (ns < 0) ns = 0;
+                    int64_t t = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec + ns;
+                    dl.tv_sec = (time_t)(t / 1000000000LL); dl.tv_nsec = (long)(t % 1000000000LL);
+                }
+            } else {
+                int64_t t = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec + (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+                dl.tv_sec = (time_t)(t / 1000000000LL); dl.tv_nsec = (long)(t % 1000000000LL);
+            }
+        }
+        pthread_mutex_lock(&g_futex[b].m);
+        if (__atomic_load_n(w, __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&g_futex[b].m); set_errno(EAGAIN); return (uint32_t)-1; }
+        g_futex[b].waiters++;
+        int rc = timed ? pthread_cond_timedwait(&g_futex[b].cv, &g_futex[b].m, &dl) : pthread_cond_wait(&g_futex[b].cv, &g_futex[b].m);
+        g_futex[b].waiters--;
+        pthread_mutex_unlock(&g_futex[b].m);
+        if (rc == ETIMEDOUT) { set_errno(ETIMEDOUT); return (uint32_t)-1; }
+        return 0;
+    }
+    if (cmd == 1 || cmd == 10) {   /* FUTEX_WAKE, FUTEX_WAKE_BITSET */
+        pthread_mutex_lock(&g_futex[b].m);
+        int n = g_futex[b].waiters < (int)val ? g_futex[b].waiters : (int)val;
+        if (g_futex[b].waiters) pthread_cond_broadcast(&g_futex[b].cv);
+        pthread_mutex_unlock(&g_futex[b].m);
+        return (uint32_t)n;
+    }
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) < 4) tl_log_line("a32: futex op %u not supported", op);
+    set_errno(ENOSYS);
+    return (uint32_t)-1;
+}
+static void x_syscall(a32dyn_cpu *c, void *d)
+{
+    uint32_t nr = c->r[0];
+    switch (nr) {
+    case 240: c->r[0] = guest_futex(c->r[1], c->r[2], c->r[3], ARG(c, 4)); return;   /* __NR_futex */
+    case 224: x_gettid(c, d); return;                                                /* __NR_gettid */
+    case 20: c->r[0] = (uint32_t)getpid(); return;                                   /* __NR_getpid */
+    case 158: sched_yield(); c->r[0] = 0; return;                                    /* __NR_sched_yield */
+    case 263: {                                                                      /* __NR_clock_gettime */
+        a32dyn_cpu t = *c; t.r[0] = c->r[1]; t.r[1] = c->r[2];
+        x_clock_gettime(&t, d); c->r[0] = t.r[0]; return;
+    }
+    default: {
+        static atomic_int said;
+        if (atomic_fetch_add(&said, 1) < 8) tl_log_line("a32: syscall %u not supported", nr);
+        set_errno(ENOSYS); c->r[0] = (uint32_t)-1; return;
+    }
+    }
+}
+
+/* writev / readv: bionic's iovec is { void *base; size_t len; }, 8 bytes */
+static int host_iov(uint32_t iov, uint32_t n, struct iovec *hv)
+{
+    if (n > 64) n = 64;
+    for (uint32_t i = 0; i < n; i++) {
+        hv[i].iov_base = H(ld32(iov + 8u * i));
+        hv[i].iov_len = hv[i].iov_base ? ld32(iov + 8u * i + 4) : 0;
+    }
+    return (int)n;
+}
+static void x_writev(a32dyn_cpu *c, void *d) { struct iovec hv[64]; int n = host_iov(c->r[1], c->r[2], hv); c->r[0] = ret_errno((long)writev((int)c->r[0], hv, n)); }
+static void x_readv(a32dyn_cpu *c, void *d) { struct iovec hv[64]; int n = host_iov(c->r[1], c->r[2], hv); c->r[0] = ret_errno((long)readv((int)c->r[0], hv, n)); }
+/* sendmsg(fd, msghdr, flags): bionic's msghdr is { name, namelen, iov, iovlen, control, controllen, flags }, 28 bytes.
+ * Ancillary data (descriptor passing) is not carried. boost::asio sends this way. */
+static void x_sendmsg(a32dyn_cpu *c, void *d)
+{
+    uint32_t m = c->r[1];
+    struct iovec hv[64];
+    int n = host_iov(ld32(m + 8), ld32(m + 12), hv);
+    struct sockaddr_storage ss; socklen_t sl = 0;
+    struct msghdr hm;
+    memset(&hm, 0, sizeof(hm));
+    hm.msg_iov = hv; hm.msg_iovlen = n;
+    if (ld32(m) && !host_sockaddr(ld32(m), ld32(m + 4), &ss, &sl)) { hm.msg_name = &ss; hm.msg_namelen = sl; }
+    c->r[0] = ret_errno((long)sendmsg((int)c->r[0], &hm, msg_flags(c->r[2])));
+}
+
+/* realpath(path, resolved): the path as the game sees it (its own folder is /data/data/app), with . and .. and repeated
+ * slashes taken out, when the file is there. On failure resolved is left alone (Irrlicht reads it then). */
+static void x_realpath(a32dyn_cpu *c, void *d)
+{
+    const char *in = S(c->r[0]);
+    if (!in || !*in) { set_errno(in ? ENOENT : EINVAL); c->r[0] = 0; return; }
+    char full[1100], out[1100], hb[1100];
+    snprintf(full, sizeof(full), "%s%s", in[0] == '/' ? "" : "/data/data/app/", in);
+    size_t on = 0;
+    out[0] = 0;
+    for (const char *p = full; *p;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = strchr(p, '/');
+        size_t k = e ? (size_t)(e - p) : strlen(p);
+        if (k == 1 && p[0] == '.') { }
+        else if (k == 2 && p[0] == '.' && p[1] == '.') { while (on && out[on - 1] != '/') on--; if (on) on--; out[on] = 0; }
+        else if (on + 1 + k < sizeof(out)) { out[on++] = '/'; memcpy(out + on, p, k); on += k; out[on] = 0; }
+        p += k;
+    }
+    if (!on) { out[0] = '/'; out[1] = 0; on = 1; }
+    const char *h = tl_path_resolve(out, hb, sizeof(hb));
+    struct stat st;
+    if (!h || stat(h, &st) != 0) { set_errno(h ? errno : ENOENT); c->r[0] = 0; return; }
+    if (c->r[1]) { char *dst = (char *)H(c->r[1]); if (dst) memcpy(dst, out, on + 1); c->r[0] = c->r[1]; }
+    else c->r[0] = gstrdup(out);
+}
+
+/* epoll, on kqueue. boost::asio's reactor (both games) is epoll: without it the io_service cannot even be made.
+ * bionic's epoll_event on ARM is 16 bytes: uint32 events, then the 64-bit data at +8. The epoll descriptor is a kqueue
+ * (a real descriptor, so close() works); data rides in each event's udata. Edge-triggered = EV_CLEAR, one-shot =
+ * EV_ONESHOT. EPOLL_CTL_MOD removes both filters and adds what is asked again, which also re-arms an edge-triggered
+ * descriptor that is still ready -- asio's interrupter relies on exactly that. */
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
+static void x_epoll_create(a32dyn_cpu *c, void *d)
+{
+#if defined(__APPLE__)
+    c->r[0] = ret_errno(kqueue());
+#else
+    set_errno(ENOSYS); c->r[0] = (uint32_t)-1;
+#endif
+}
+static void x_epoll_ctl(a32dyn_cpu *c, void *d)   /* epoll_ctl(epfd, op, fd, struct epoll_event *) */
+{
+#if defined(__APPLE__)
+    int kq = (int)c->r[0], op = (int)c->r[1], fd = (int)c->r[2];
+    uint32_t ev = c->r[3], events = ev ? ld32(ev) : 0;
+    uint64_t data = ev ? ((uint64_t)ld32(ev + 8) | ((uint64_t)ld32(ev + 12) << 32)) : 0;
+    if (op < 1 || op > 3) { set_errno(EINVAL); c->r[0] = (uint32_t)-1; return; }
+    if (op != 1) {   /* EPOLL_CTL_DEL (2), EPOLL_CTL_MOD (3): take both filters off (one may not be there) */
+        struct kevent del;
+        EV_SET(&del, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL); kevent(kq, &del, 1, NULL, 0, NULL);
+        EV_SET(&del, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL); kevent(kq, &del, 1, NULL, 0, NULL);
+        if (op == 2) { c->r[0] = 0; return; }
+    }
+    uint16_t fl = EV_ADD | EV_ENABLE;
+    if (events & 0x80000000u) fl |= EV_CLEAR;     /* EPOLLET */
+    if (events & 0x40000000u) fl |= EV_ONESHOT;   /* EPOLLONESHOT */
+    struct kevent k[2];
+    int n = 0;
+    if (events & (0x001u | 0x002u | 0x2000u)) { EV_SET(&k[n], fd, EVFILT_READ, fl, 0, 0, (void *)(uintptr_t)data); n++; }   /* IN PRI RDHUP */
+    if (events & 0x004u) { EV_SET(&k[n], fd, EVFILT_WRITE, fl, 0, 0, (void *)(uintptr_t)data); n++; }                     /* OUT */
+    c->r[0] = n ? ret_errno(kevent(kq, k, n, NULL, 0, NULL)) : 0;
+#else
+    set_errno(ENOSYS); c->r[0] = (uint32_t)-1;
+#endif
+}
+static void x_epoll_wait(a32dyn_cpu *c, void *d)   /* epoll_wait(epfd, events, max, timeout ms); epoll_pwait's mask is ignored */
+{
+#if defined(__APPLE__)
+    int kq = (int)c->r[0], max = (int)c->r[2], tmo = (int)c->r[3];
+    uint32_t out = c->r[1];
+    if (max <= 0 || !H(out)) { set_errno(EINVAL); c->r[0] = (uint32_t)-1; return; }
+    if (max > 128) max = 128;
+    struct kevent kev[256];
+    struct timespec ts, *pts = NULL;
+    if (tmo >= 0) { ts.tv_sec = tmo / 1000; ts.tv_nsec = (long)(tmo % 1000) * 1000000L; pts = &ts; }
+    int n = kevent(kq, NULL, 0, kev, max * 2, pts);
+    if (n < 0) { c->r[0] = ret_errno(n); return; }
+    uintptr_t ids[128];
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t e = 0;
+        if (kev[i].flags & EV_ERROR) e |= 0x008u;   /* EPOLLERR */
+        if (kev[i].filter == EVFILT_READ) {
+            e |= 0x001u;
+            if (kev[i].flags & EV_EOF) e |= 0x2000u | (kev[i].fflags ? 0x008u : 0);   /* RDHUP; ERR with a socket error */
+        } else if (kev[i].filter == EVFILT_WRITE) {
+            e |= 0x004u;
+            if (kev[i].flags & EV_EOF) e |= 0x010u | (kev[i].fflags ? 0x008u : 0);    /* HUP */
+        } else continue;
+        /* one entry per descriptor: its read and write readiness together */
+        int j = 0;
+        while (j < m && ids[j] != kev[i].ident) j++;
+        if (j == m) {
+            if (m >= max) continue;
+            ids[m++] = kev[i].ident;
+            uint64_t data = (uint64_t)(uintptr_t)kev[i].udata;
+            st32(out + 16u * (uint32_t)j, 0); st32(out + 16u * (uint32_t)j + 4, 0); st64(out + 16u * (uint32_t)j + 8, data);
+        }
+        st32(out + 16u * (uint32_t)j, ld32(out + 16u * (uint32_t)j) | e);
+    }
+    c->r[0] = (uint32_t)m;
+#else
+    set_errno(ENOSYS); c->r[0] = (uint32_t)-1;
+#endif
+}
+
+/* wide characters and locales, the rest of what gnustl's <locale> and <iostream> import. bionic before Android 5 had
+ * no locales: the "C" locale, collation is plain comparison. Multibyte text is taken as UTF-8 where it is UTF-8 and as
+ * one character per byte where it is not; no shift state is kept between calls (bionic's mbstate_t is not the host's). */
+static int utf8_dec(const uint8_t *s, size_t n, uint32_t *w)   /* bytes used; 0 at NUL; -2 when cut short */
+{
+    if (!n) return -2;
+    uint8_t b = s[0];
+    if (b < 0x80) { *w = b; return b ? 1 : 0; }
+    int k = b >= 0xF0 && b < 0xF8 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 0;
+    if (!k) { *w = b; return 1; }
+    if ((size_t)k > n) return -2;
+    uint32_t v = b & (0x7F >> k);
+    for (int i = 1; i < k; i++) { if ((s[i] & 0xC0) != 0x80) { *w = b; return 1; } v = (v << 6) | (s[i] & 0x3F); }
+    *w = v;
+    return k;
+}
+static int utf8_enc(uint32_t w, uint8_t *o)
+{
+    if (w < 0x80) { o[0] = (uint8_t)w; return 1; }
+    if (w < 0x800) { o[0] = (uint8_t)(0xC0 | (w >> 6)); o[1] = (uint8_t)(0x80 | (w & 0x3F)); return 2; }
+    if (w < 0x10000) { o[0] = (uint8_t)(0xE0 | (w >> 12)); o[1] = (uint8_t)(0x80 | ((w >> 6) & 0x3F)); o[2] = (uint8_t)(0x80 | (w & 0x3F)); return 3; }
+    o[0] = (uint8_t)(0xF0 | ((w >> 18) & 7)); o[1] = (uint8_t)(0x80 | ((w >> 12) & 0x3F)); o[2] = (uint8_t)(0x80 | ((w >> 6) & 0x3F)); o[3] = (uint8_t)(0x80 | (w & 0x3F));
+    return 4;
+}
+static void x_mbrtowc(a32dyn_cpu *c, void *d)   /* mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *) */
+{
+    const uint8_t *s = H(c->r[1]);
+    if (!s) { c->r[0] = 0; return; }
+    uint32_t w = 0;
+    int k = utf8_dec(s, c->r[2], &w);
+    if (k == -2) { c->r[0] = (uint32_t)-2; return; }
+    if (c->r[0]) st32(c->r[0], w);
+    c->r[0] = (uint32_t)k;
+}
+static void x_wcrtomb(a32dyn_cpu *c, void *d)   /* wcrtomb(char *s, wchar_t w, mbstate_t *) */
+{
+    uint8_t *s = H(c->r[0]);
+    if (!s) { c->r[0] = 1; return; }
+    c->r[0] = (uint32_t)utf8_enc(c->r[1], s);
+}
+static void x_mbsrtowcs(a32dyn_cpu *c, void *d)   /* mbsrtowcs(wchar_t *dst, const char **src, size_t len, mbstate_t *) */
+{
+    uint32_t dst = c->r[0], srcp = c->r[1], len = c->r[2], sva = ld32(srcp);
+    const uint8_t *s = H(sva);
+    if (!s) { c->r[0] = 0; return; }
+    uint32_t n = 0, i = 0;
+    while (!dst || n < len) {
+        uint32_t w = 0;
+        int k = utf8_dec(s + i, 8, &w);
+        if (k <= 0) { if (dst) { st32(dst + 4u * n, 0); st32(srcp, 0); } c->r[0] = n; return; }
+        if (dst) st32(dst + 4u * n, w);
+        n++; i += (uint32_t)k;
+    }
+    st32(srcp, sva + i);
+    c->r[0] = n;
+}
+static void x_btowc(a32dyn_cpu *c, void *d) { int32_t b = (int32_t)c->r[0]; c->r[0] = b == -1 ? 0xFFFFFFFFu : (uint32_t)(uint8_t)b; }
+static void x_wctob(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] < 0x100 ? c->r[0] : 0xFFFFFFFFu; }
+static const char *const k_wctypes[] = { "", "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit" };
+static void x_wctype(a32dyn_cpu *c, void *d)
+{
+    const char *n = S(c->r[0]);
+    c->r[0] = 0;
+    for (uint32_t i = 1; n && i < sizeof(k_wctypes) / sizeof(k_wctypes[0]); i++) if (!strcmp(n, k_wctypes[i])) { c->r[0] = i; break; }
+}
+static void x_iswctype(a32dyn_cpu *c, void *d)
+{
+    wint_t w = (wint_t)c->r[0];
+    int r = 0;
+    switch (c->r[1]) {
+    case 1: r = iswalnum(w); break; case 2: r = iswalpha(w); break; case 3: r = iswblank(w); break;
+    case 4: r = iswcntrl(w); break; case 5: r = iswdigit(w); break; case 6: r = iswgraph(w); break;
+    case 7: r = iswlower(w); break; case 8: r = iswprint(w); break; case 9: r = iswpunct(w); break;
+    case 10: r = iswspace(w); break; case 11: r = iswupper(w); break; case 12: r = iswxdigit(w); break;
+    default: break;
+    }
+    c->r[0] = r != 0;
+}
+static void x_wcscpy(a32dyn_cpu *c, void *d) { wchar_t *a = (wchar_t *)(void *)H(c->r[0]); const wchar_t *b = (const wchar_t *)(void *)H(c->r[1]); if (a && b) wcscpy(a, b); }
+static void x_wmemchr(a32dyn_cpu *c, void *d)
+{
+    const wchar_t *s = (const wchar_t *)(void *)H(c->r[0]);
+    const wchar_t *p = s && c->r[2] ? wmemchr(s, (wchar_t)c->r[1], c->r[2]) : NULL;
+    c->r[0] = VA(p);
+}
+static void x_wmemcmp(a32dyn_cpu *c, void *d)
+{
+    const wchar_t *a = (const wchar_t *)(void *)H(c->r[0]), *b = (const wchar_t *)(void *)H(c->r[1]);
+    c->r[0] = a && b ? (uint32_t)wmemcmp(a, b, c->r[2]) : 0;
+}
+static void x_wcscoll(a32dyn_cpu *c, void *d) { x_wcscmp(c, d); }
+static void x_strxfrm(a32dyn_cpu *c, void *d)   /* the "C" locale: the string itself */
+{
+    char *dst = (char *)H(c->r[0]); const char *src = S(c->r[1]);
+    size_t len = src ? strlen(src) : 0;
+    if (dst && src && c->r[2] > len) memcpy(dst, src, len + 1);
+    c->r[0] = (uint32_t)len;
+}
+static void x_wcsxfrm(a32dyn_cpu *c, void *d)
+{
+    wchar_t *dst = (wchar_t *)(void *)H(c->r[0]); const wchar_t *src = (const wchar_t *)(void *)H(c->r[1]);
+    size_t len = src ? wcslen(src) : 0;
+    if (dst && src && c->r[2] > len) memcpy(dst, src, (len + 1) * 4);
+    c->r[0] = (uint32_t)len;
+}
+static void x_getwc(a32dyn_cpu *c, void *d) { FILE *f = host_file(c->r[0]); c->r[0] = f ? (uint32_t)fgetwc(f) : 0xFFFFFFFFu; }
+static void x_ungetwc(a32dyn_cpu *c, void *d) { FILE *f = host_file(c->r[1]); c->r[0] = f ? (uint32_t)ungetwc((wint_t)c->r[0], f) : 0xFFFFFFFFu; }
+/* a wide format or result, narrowed or widened (formats are ASCII) */
+static void narrow_w(uint32_t wva, char *o, size_t n)
+{
+    size_t i = 0;
+    for (uint32_t w; i + 1 < n && wva && (w = ld32(wva + 4u * (uint32_t)i)) != 0; i++) o[i] = w < 0x80 ? (char)w : '?';
+    o[i] = 0;
+}
+static void x_wcsftime(a32dyn_cpu *c, void *d)   /* wcsftime(wchar_t *s, size_t max, const wchar_t *fmt, const struct tm *) */
+{
+    char f[256], o[512];
+    narrow_w(c->r[2], f, sizeof(f));
+    struct tm t; get_tm(c->r[3], &t);
+    size_t n = strftime(o, sizeof(o), f, &t);
+    if (!c->r[0] || n + 1 > c->r[1]) { c->r[0] = 0; return; }
+    for (size_t i = 0; i <= n; i++) st32(c->r[0] + 4u * (uint32_t)i, (uint8_t)o[i]);
+    c->r[0] = (uint32_t)n;
+}
+static uint32_t wformat_to(uint32_t dst, uint32_t n, uint32_t wfmt, a32x_args *a)
+{
+    char f[512];
+    narrow_w(wfmt, f, sizeof(f));
+    sbuf s = { 0 };
+    a32_format(&s, f, a);
+    size_t len = s.n;
+    if (dst && n) {
+        size_t k = len < n - 1 ? len : n - 1;
+        for (size_t i = 0; i < k; i++) st32(dst + 4u * (uint32_t)i, (uint8_t)s.b[i]);
+        st32(dst + 4u * (uint32_t)k, 0);
+    }
+    free(s.b);
+    return len >= n ? (uint32_t)-1 : (uint32_t)len;   /* swprintf: -1 when it did not fit */
+}
+static void x_swprintf(a32dyn_cpu *c, void *d) { a32x_args a; a32x_args_regs(&a, c, 3); c->r[0] = wformat_to(c->r[0], c->r[1], c->r[2], &a); }
+static void x_vswprintf(a32dyn_cpu *c, void *d) { a32x_args a; a32x_args_va(&a, c->r[3]); c->r[0] = wformat_to(c->r[0], c->r[1], c->r[2], &a); }
+
+/* the float and double classifiers bionic exports under more than one name */
+static void x___isfinitef(a32dyn_cpu *c, void *d) { c->r[0] = isfinite(F(c->r[0])) ? 1 : 0; }
+static void x___isinff(a32dyn_cpu *c, void *d) { c->r[0] = isinf(F(c->r[0])) ? 1 : 0; }
+static void x___isinf(a32dyn_cpu *c, void *d) { c->r[0] = isinf(D(c->r[0], c->r[1])) ? 1 : 0; }
+static void x___isnan(a32dyn_cpu *c, void *d) { c->r[0] = isnan(D(c->r[0], c->r[1])) ? 1 : 0; }
+static void x___isnormalf(a32dyn_cpu *c, void *d) { c->r[0] = isnormal(F(c->r[0])) ? 1 : 0; }
+static void x___isnormal(a32dyn_cpu *c, void *d) { c->r[0] = isnormal(D(c->r[0], c->r[1])) ? 1 : 0; }
+
+/* gnustl's reference counts (its std::string is copy-on-write): __exchange_and_add returns the old value. A stub that
+ * said 0 would free a shared string at the first release of any copy of it. */
+static void x_gnu_exchange_and_add(a32dyn_cpu *c, void *d)
+{
+    int32_t *p = (int32_t *)(void *)H(c->r[0]);
+    c->r[0] = p ? (uint32_t)__atomic_fetch_add(p, (int32_t)c->r[1], __ATOMIC_ACQ_REL) : 0;
+}
+static void x_gnu_atomic_add(a32dyn_cpu *c, void *d) { int32_t *p = (int32_t *)(void *)H(c->r[0]); if (p) __atomic_fetch_add(p, (int32_t)c->r[1], __ATOMIC_ACQ_REL); }
+
 /* ------------------------------------------------------------------ the table */
 
 typedef struct { const char *name; a32x_fn fn; } xent;
@@ -2982,18 +3895,37 @@ static const xent g_x[] = {
     { "AConfiguration_getCountry", x_AConfiguration_getCountry }, { "AAssetManager_openDir", x_AAssetManager_openDir },
     { "AAssetDir_getNextFileName", x_AAssetDir_getNextFileName }, { "AAssetDir_close", x_AAssetDir_close },
     { "AAssetDir_rewind", x_AAssetDir_rewind }, { "pthread_exit", x_pthread_exit }, { "pthread_attr_getstacksize", x_attr_getstacksize },
-    { "pthread_kill", x_ok }, { "pthread_setname_np", x_ok },
+    { "pthread_kill", x_ok }, { "pthread_setname_np", x_ok }, { "pthread_attr_destroy", x_ok },
     { "pthread_attr_setdetachstate", x_attr_setdetach }, { "pthread_attr_getdetachstate", x_attr_getdetach },
     { "AAsset_seek", x_AAsset_seek }, { "AAsset_seek64", x_AAsset_seek }, { "AAsset_getRemainingLength", x_AAsset_getRemainingLength },
     { "AAsset_openFileDescriptor", x_AAsset_openFileDescriptor }, { "ANativeWindow_setBuffersGeometry", x_null },
     { "ANativeWindow_getWidth", x_ANativeWindow_getWidth }, { "ANativeWindow_getHeight", x_ANativeWindow_getHeight },
     { "ANativeActivity_finish", x_ok }, { "ANativeActivity_setWindowFlags", x_ok }, { "ANativeActivity_showSoftInput", x_ok },
     { "ANativeActivity_hideSoftInput", x_ok },
+    { "funopen", x_funopen }, { "syscall", x_syscall }, { "writev", x_writev }, { "readv", x_readv }, { "sendmsg", x_sendmsg },
+    { "realpath", x_realpath }, { "epoll_create", x_epoll_create }, { "epoll_create1", x_epoll_create },
+    { "epoll_ctl", x_epoll_ctl }, { "epoll_wait", x_epoll_wait }, { "epoll_pwait", x_epoll_wait },
+    { "mbrtowc", x_mbrtowc }, { "wcrtomb", x_wcrtomb }, { "mbsrtowcs", x_mbsrtowcs }, { "btowc", x_btowc }, { "wctob", x_wctob },
+    { "wctype", x_wctype }, { "iswctype", x_iswctype }, { "wcscpy", x_wcscpy }, { "wmemchr", x_wmemchr }, { "wmemcmp", x_wmemcmp },
+    { "wcscoll", x_wcscoll }, { "strxfrm", x_strxfrm }, { "wcsxfrm", x_wcsxfrm }, { "getwc", x_getwc }, { "fgetwc", x_getwc },
+    { "putwc", x_fputwc }, { "ungetwc", x_ungetwc }, { "wcsftime", x_wcsftime }, { "swprintf", x_swprintf },
+    { "vswprintf", x_vswprintf }, { "__isfinitef", x___isfinitef }, { "finitef", x___isfinitef }, { "__finitef", x___isfinitef },
+    { "finite", x_isfinite }, { "__finite", x_isfinite }, { "__isinff", x___isinff }, { "isinff", x___isinff },
+    { "__isinf", x___isinf }, { "isinf", x___isinf }, { "__isnan", x___isnan }, { "isnan", x___isnan }, { "__isnanf", x_isnanf },
+    { "__isnormalf", x___isnormalf }, { "__isnormal", x___isnormal }, { "__cxa_finalize", x_ok },
+    { "_ZN9__gnu_cxx18__exchange_and_addEPVii", x_gnu_exchange_and_add }, { "_ZN9__gnu_cxx12__atomic_addEPVii", x_gnu_atomic_add },
     { "__husk_sl_ok", sl_ok }, { "__husk_sl_out0", sl_out0 }, { "__husk_sl_out00", sl_out00 },
-    { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_set_rate", sl_set_rate }, { "__husk_sl_get_rate", sl_get_rate },
-    { "__husk_sl_rate_caps", sl_rate_caps }, { "__husk_sl_rate_range", sl_rate_range }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_bq_state", sl_bq_state },
-    { "__husk_sl_set_play", sl_set_play }, { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_create", sl_create },
-    { "__husk_sl_get_itf", sl_get_itf },
+    { "__husk_sl_obj_state", sl_obj_state }, { "__husk_sl_rate_caps", sl_rate_caps }, { "__husk_sl_rate_range", sl_rate_range },
+    { "__husk_sl_create", sl_create }, { "__husk_sl_player", sl_player }, { "__husk_sl_realize", sl_realize },
+    { "__husk_sl_destroy", sl_destroy }, { "__husk_sl_get_itf", sl_get_itf }, { "__husk_sl_set_play", sl_set_play },
+    { "__husk_sl_get_play", sl_get_play }, { "__husk_sl_duration", sl_duration }, { "__husk_sl_position", sl_position },
+    { "__husk_sl_play_cb", sl_play_cb }, { "__husk_sl_play_mask", sl_play_mask }, { "__husk_sl_play_getmask", sl_play_getmask },
+    { "__husk_sl_bq_enqueue", sl_bq_enqueue }, { "__husk_sl_bq_clear", sl_bq_clear }, { "__husk_sl_bq_state", sl_bq_state },
+    { "__husk_sl_bq_cb", sl_bq_cb }, { "__husk_sl_vol_set", sl_vol_set }, { "__husk_sl_vol_get", sl_vol_get },
+    { "__husk_sl_vol_max", sl_vol_max }, { "__husk_sl_vol_mute", sl_vol_mute }, { "__husk_sl_vol_getmute", sl_vol_getmute },
+    { "__husk_sl_vol_pan_on", sl_vol_pan_on }, { "__husk_sl_vol_getpan_on", sl_vol_getpan_on }, { "__husk_sl_vol_pan", sl_vol_pan },
+    { "__husk_sl_vol_getpan", sl_vol_getpan }, { "__husk_sl_set_rate", sl_set_rate }, { "__husk_sl_get_rate", sl_get_rate },
+    { "__husk_sl_seek", sl_seek }, { "__husk_sl_set_loop", sl_set_loop }, { "__husk_sl_get_loop", sl_get_loop },
 };
 
 a32x_fn a32x_find(const char *name, void **data)

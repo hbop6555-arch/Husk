@@ -79,6 +79,21 @@ using PageTable = std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENT
 std::uint8_t *g_mem;
 std::uint32_t g_size;
 a32dyn_svc_fn g_svc;
+/* Linux's kernel user helpers, the page at 0xffff0000 every 32-bit ARM process has: ARMv5 code (armeabi) has no
+ * atomic instructions, so gnustl, gabi++ and bionic's own atomics call __kuser_cmpxchg (0xffff0fc0) and friends there.
+ * Without the page every atomic of an armeabi game (Cartoon Wars: Blade, Flick Tennis) jumped into nothing. The
+ * routines are the kernel's own ARMv7 ones (ldrex/strex under the shared exclusive monitor), assembled:
+ *   0xf60 __kuser_cmpxchg64(&old, &new, ptr)  0xfa0 __kuser_memory_barrier  0xfc0 __kuser_cmpxchg(old, new, ptr)
+ *   0xfe0 __kuser_get_tls                     0xffc __kuser_helper_version = 5 */
+constexpr std::uint32_t kKuser = 0xffff0000u;
+alignas(4096) std::uint8_t g_kuser[4096];
+const std::uint32_t k_kuser_code[] = {
+    0xe92d00f0, 0xe1c040d0, 0xe1c160d0, 0xf57ff05b, 0xe1b20f9f, 0xe0303004, 0x00313005, 0x01a23f96, 0x03330001,
+    0x0afffff9, 0xf57ff05b, 0xe2730000, 0xe8bd00f0, 0xe12fff1e, 0x00000000, 0x00000000, 0xf57ff05b, 0xe12fff1e,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xf57ff05b, 0xe1923f9f, 0xe0533000,
+    0x01823f91, 0x03330001, 0x0afffffa, 0xe2730000, 0xeaffffef, 0xee1d0f70, 0xe12fff1e, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000005,
+};
 PageTable *g_pt;
 ExclusiveMonitor *g_monitor;
 std::atomic<std::size_t> g_next_id{0};
@@ -108,7 +123,9 @@ struct Env final : A32::UserCallbacks {
 
     std::uint8_t *at(std::uint32_t a, std::uint32_t n)
     {
-        return (std::uint64_t)a + n <= g_size ? g_mem + a : nullptr;
+        if ((std::uint64_t)a + n <= g_size) return g_mem + a;
+        if (a >= kKuser && (std::uint64_t)a + n <= (std::uint64_t)kKuser + sizeof(g_kuser)) return g_kuser + (a - kKuser);
+        return nullptr;
     }
     void bad(const char *what, std::uint32_t a)
     {
@@ -301,6 +318,8 @@ extern "C" void a32dyn_init(std::uint8_t *mem, std::uint32_t size, a32dyn_svc_fn
         g_svc = svc;
         g_pt = new PageTable{};
         for (std::uint32_t p = 0; p < size / kPage; p++) (*g_pt)[p] = mem + (std::size_t)p * kPage;
+        std::memcpy(g_kuser + 0xf60, k_kuser_code, sizeof(k_kuser_code));
+        (*g_pt)[kKuser / kPage] = g_kuser;
         g_monitor = new ExclusiveMonitor(kMaxJits);
         tl_log_line("a32dyn: Dynarmic for 32-bit code, guest memory %u MiB", size >> 20);
     });
