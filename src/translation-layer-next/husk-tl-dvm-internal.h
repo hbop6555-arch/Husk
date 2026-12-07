@@ -120,6 +120,9 @@ extern _Thread_local int t_depth;
 
 /* ---- the natives (husk-tl-dvm-natives.c) */
 dvm_native_fn dvm_intrinsic(const char *cls, const char *name, const char *sig);
+/* For a fast path (dvm_fast_path: C code run in place of a method that has bytecode) that finds the call is not its case:
+ * call this and return false, and the method's own code runs instead. */
+void dvm_fast_path_decline(void);
 void dvm_natives_init(void);
 
 #endif

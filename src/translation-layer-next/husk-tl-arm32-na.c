@@ -442,11 +442,46 @@ static void after_egl10_clinit(jobj *self, const jvalue *args)
     if (made) tl_log_line("javaapp: %d of EGL10's EGL_NO_* constants were null in the framework: made objects, as on Android", made);
 }
 
+/* After MediaPlayer.prepare(): the 3.4 framework's synchronous prepare opens the decoder and returns, and only prepareAsync
+ * tells the OnPreparedListener. Android tells it after either. Batman: Arkham City Lockdown prepares each movie with prepare()
+ * on a thread of its own and starts it from onPrepared (MoviePreparationThread), so a movie whose sound Husk can decode would
+ * never start, never end, and the engine would wait for it. The listener is told from the main loop by the framework's own
+ * runnable for that (MediaPlayer$$ExternalSyntheticLambda5, which calls lambda$prepareAsync$0: mOnPrepared.onPrepared), or
+ * directly if that class is not there. A post hook runs only when prepare() returned normally. */
+static void after_mediaplayer_prepare(jobj *self, const jvalue *args)
+{
+    (void)args;
+    if (!self) return;
+    jvalue l = tl_jni_get_field(self, "mOnPrepared", "Landroid/media/MediaPlayer$OnPreparedListener;");
+    if (tl_jni_pending()) { tl_jni_clear(); return; }
+    if (!l.l) return;
+    jvalue h = tl_jni_get_field(self, "mMain", "Landroid/os/Handler;");
+    if (tl_jni_pending()) { tl_jni_clear(); h.l = NULL; }
+    tl_jclass *jc = dvm_class_named("android/media/MediaPlayer$$ExternalSyntheticLambda5");
+    dvm_class *c = jc ? dvm_class_of(jc) : NULL;
+    dvm_method *init = c ? dvm_find_method(c, "<init>", "(Landroid/media/MediaPlayer;)V", false) : NULL;
+    dvm_method *lam = dvm_find_method(dvm_class_of(dvm_object_class(self)), "lambda$prepareAsync$0$android-media-MediaPlayer", "()V", false);
+    if (h.l && init && lam && dvm_ensure_init(c)) {
+        jobj *r = dvm_new_object(jc); dvm_slots(r);
+        jvalue p, rv; p.j = 0; p.l = self;
+        if (dvm_call(init, r, &p, &rv)) {
+            jvalue pa; pa.j = 0; pa.l = r;
+            tl_jni_call((jobj *)h.l, "post", "(Ljava/lang/Runnable;)Z", &pa);
+            if (!tl_jni_pending()) return;
+        }
+    }
+    if (tl_jni_pending()) tl_jni_clear();
+    jvalue arg; arg.j = 0; arg.l = self;
+    tl_jni_call((jobj *)l.l, "onPrepared", "(Landroid/media/MediaPlayer;)V", &arg);
+    if (tl_jni_pending()) tl_jni_clear();
+}
+
 /* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/view/View") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_view_clinit;
     if (!strcmp(cls, "javax/microedition/khronos/egl/EGL10") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_egl10_clinit;
+    if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "prepare") && !strcmp(sig, "()V")) return after_mediaplayer_prepare;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;

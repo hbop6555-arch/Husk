@@ -1316,6 +1316,14 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     husk_aosp_set_session(A.pkg, cfg->width, cfg->height);
     tl_log_line("javaapp: %s, launcher %s, application %s", A.pkg, A.activity, A.application[0] ? A.application : "(none)");
     link_obbs(cfg->apk_path, A.ext, A.pkg);
+    {   /* Android/data/<package>/files exists on a phone before an app first asks for it (the system makes it), and apps write
+           there by its /sdcard path without asking: Arkham Origins' first write of PlayerSave.bin failed with ENOENT */
+        char p[1400];
+        snprintf(p, sizeof(p), "%s/Android", A.ext); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/Android/data", A.ext); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/Android/data/%s", A.ext, A.pkg); mkdir(p, 0755);
+        snprintf(p, sizeof(p), "%s/Android/data/%s/files", A.ext, A.pkg); mkdir(p, 0755);
+    }
     tl_nwindow_configure(cfg->width, cfg->height, cfg->metal_layer);
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     { void tl_set_data_dir(const char *dir); tl_set_data_dir(A.data); }

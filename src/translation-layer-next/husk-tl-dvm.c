@@ -1082,11 +1082,20 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
     return ok;
 }
 
+static _Thread_local bool t_fast_declined;
+void dvm_fast_path_decline(void) { t_fast_declined = true; }
+
 static bool dvm_call_inner(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     ret->j = 0;
     if (m->proxy_method) { bool dvm_proxy_invoke(dvm_method *, jobj *, const jvalue *, jvalue *); return dvm_proxy_invoke(m, self, params, ret); }
-    if (m->intrinsic) return m->intrinsic(self, params, ret);
+    if (m->intrinsic) {
+        if (m->intrinsic(self, params, ret)) return true;
+        if (!t_fast_declined) return false;
+        t_fast_declined = false;                        /* a fast path that declined: the method's own code runs */
+        if (!m->insns) return false;
+        ret->j = 0;
+    }
     if (!m->insns) {
         if (m->flags & 0x100) return call_native(m, self, params, ret);
         return dvm_throw("java/lang/AbstractMethodError", "%s.%s%s", m->cls->name, m->name, m->sig);

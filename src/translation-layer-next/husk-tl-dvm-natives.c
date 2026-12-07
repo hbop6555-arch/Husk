@@ -18,6 +18,7 @@
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
 #include <strings.h>
+#include <dirent.h>
 #include <CoreFoundation/CoreFoundation.h>   /* before the redirect below (also included where it is used) */
 #include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
@@ -2399,6 +2400,43 @@ NAT(VideoView_stopPlayback)
     return true;
 }
 
+/* Google's expansion downloader library (com.google.android.vending.expansion.downloader), which a game bundles to fetch its
+ * OBB from Play: startDownloadServiceIfRequired answers 0 ("no download required") only when the library's own database
+ * says it downloaded and checked the files. A game that arrives with its OBB (an XAPK) starts with that database
+ * empty, so the library asks for a licence check and a download, from a Play service that is not here; Batman: Arkham
+ * Origins then found "no space" for a download and stopped. When the app's Android/obb/<package> holds a main expansion
+ * file (Husk links the XAPK's there before the app starts), the answer is 0, as it is after a download. Otherwise the
+ * library's own code runs. The class names are the library's own; an app that renamed them is not helped. */
+const char *tl_path_resolve(const char *path, char *buf, size_t n);   /* husk-tl-bionic-io.c */
+NAT(Downloader_startIfRequired)
+{
+    (void)self;
+    jobj *ctx = (jobj *)a[0].l;
+    if (!ctx) { dvm_fast_path_decline(); return false; }
+    jvalue pk = tl_jni_call(ctx, "getPackageName", "()Ljava/lang/String;", NULL);
+    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
+    const char *pkg = pk.l ? tl_jni_string(pk.l) : NULL;
+    if (!pkg || !pkg[0] || strchr(pkg, '/')) { dvm_fast_path_decline(); return false; }
+    char guest[400], buf[1100];
+    snprintf(guest, sizeof(guest), "/sdcard/Android/obb/%s", pkg);
+    const char *dir = tl_path_resolve(guest, buf, sizeof(buf));
+    bool have = false;
+    DIR *d = dir ? opendir(dir) : NULL;
+    if (d) {
+        struct dirent *e;
+        while (!have && (e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            have = l > 9 && !strncmp(e->d_name, "main.", 5) && !strcmp(e->d_name + l - 4, ".obb");
+        }
+        closedir(d);
+    }
+    if (!have) { dvm_fast_path_decline(); return false; }
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: the expansion downloader is told nothing needs downloading: Android/obb/%s has the main file", pkg);
+    ret->j = 0;
+    return true;
+}
+
 /* Display: the 3.4 framework's answers the whole screen (husk.Native's size) for getMetrics, getSize, getWidth and the like. An
  * application window there does not get the whole screen: husk/ViewRoot insets it by the display cutout's sides (the Dynamic
  * Island in landscape: 124 pixels at each end of a 1748x804 screen) and by the system bars it has not hidden. Android answers
@@ -2734,7 +2772,7 @@ NAT(GooglePackages_signature)
     }
     jobj *o = g_google_sig;
     pthread_mutex_unlock(&g_google_sig_lk);
-    if (!o) return false;               /* could not make it: the framework's own code runs */
+    if (!o) { dvm_fast_path_decline(); return false; }   /* could not make it: the framework's own code runs */
     *ret = L(o);
     return true;
 }
@@ -2757,6 +2795,10 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
     if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "stopPlayback") && !strcmp(sig, "()V")) return VideoView_stopPlayback;
     if (!strcmp(cls, "android/widget/VideoView$$ExternalSyntheticLambda0") && !strcmp(name, "run") && !strcmp(sig, "()V")) return VideoView_lambda_run;
     if (!strcmp(cls, "android/util/StateSet") && !strcmp(name, "stateSetMatches") && !strcmp(sig, "([I[I)Z")) return StateSet_matches;
+    if ((!strcmp(cls, "com/google/android/vending/expansion/downloader/DownloaderClientMarshaller")
+         || !strcmp(cls, "com/google/android/vending/expansion/downloader/impl/DownloaderService"))
+        && !strcmp(name, "startDownloadServiceIfRequired") && !strncmp(sig, "(Landroid/content/Context;", 26)
+        && strlen(sig) > 2 && !strcmp(sig + strlen(sig) - 2, ")I")) return Downloader_startIfRequired;
     if (!strcmp(cls, "android/view/Display")) {
         if (!strcmp(name, "getMetrics") && !strcmp(sig, "(Landroid/util/DisplayMetrics;)V")) return Display_getMetrics;
         if (!strcmp(name, "getSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getSize;
