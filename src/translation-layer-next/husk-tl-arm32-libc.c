@@ -1498,7 +1498,7 @@ static void x_longjmp(a32dyn_cpu *c, void *d)
 
 /* ------------------------------------------------------------------ process, environment, C++ runtime */
 
-static void x_abort(a32dyn_cpu *c, void *d) { tl_log_line("a32: the game called abort()"); c->r[15] = tl_a32_sentinel(); }
+static void x_abort(a32dyn_cpu *c, void *d) { tl_log_line("a32: the game called abort()"); tl_a32_abort_report(c->r); c->r[15] = tl_a32_sentinel(); }
 static void x_exit(a32dyn_cpu *c, void *d) { tl_log_line("a32: the game called exit(%d)", (int)c->r[0]); c->r[15] = tl_a32_sentinel(); }
 static void x_raise(a32dyn_cpu *c, void *d)
 {
