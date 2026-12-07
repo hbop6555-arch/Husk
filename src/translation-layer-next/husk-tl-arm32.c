@@ -1786,6 +1786,7 @@ static void trail_signal(int sig, siginfo_t *si, void *uc)
 unsigned long husk_unity_frames(void);   /* husk-tl-unity-app.c: the frames the game drew ("alive: N frames"); the java app's own
                                           * tl_javaapp_frames counts Husk's compositor ticks, which go on while the game is stuck */
 static unsigned Gstall_seen[64];   /* each trail's count at the watcher's last look (every 5 s) */
+static void stall_trail_print(int t, unsigned n);
 static void stall_thread_dump(void)
 {
     unsigned *seen = Gstall_seen;
@@ -1800,6 +1801,41 @@ static void stall_thread_dump(void)
         }
         tl_log_line("a32:  thread %d: %u imports in all, %u lately, %s", t, n, d,
                     T->inside ? "blocked inside its last one:" : d ? "running:" : "in guest code, no imports lately; last ones:");
+        stall_trail_print(t, n);
+    }
+}
+/* A game can hang while it still draws: Football Heroes PRO keeps rendering its fade while the thread loading the next
+ * scene never finishes, and the frame-based dump above never fires. So each look also follows every guest thread: one
+ * that was busy (imports in the 30 s before) and then makes no import for 20 s is reported once, with where it sits,
+ * even while frames keep coming. Threads idle from the start (workers parked in a wait) are not, and at most 6 reports
+ * are written in a run. */
+static unsigned Gq_last[64], Gq_quiet[64], Gq_busy[64];
+static unsigned char Gq_said[64];
+static int Gq_reports;
+static void stall_quiet_threads(void)
+{
+    for (int t = 0; t < nGtrails && t < 64; t++) {
+        a32_trail *T = Gtrails[t];
+        if (!T) continue;
+        unsigned n = __atomic_load_n(&T->n, __ATOMIC_ACQUIRE);
+        if (n != Gq_last[t]) {
+            Gq_busy[t] = 6;            /* busy: remembered for 30 s of looks */
+            Gq_last[t] = n; Gq_quiet[t] = 0; Gq_said[t] = 0;
+            continue;
+        }
+        if (Gq_busy[t]) Gq_busy[t]--;
+        if (++Gq_quiet[t] == 4 && Gq_busy[t] && !Gq_said[t] && Gq_reports < 6) {
+            Gq_said[t] = 1; Gq_reports++;
+            tl_log_line("a32: thread %d made %u imports, then none for 20 s while frames go on; %s", t, n,
+                        T->inside ? "it is blocked inside its last one:" : "it is in guest code (a loop, or a spin wait); its last ones:");
+            stall_trail_print(t, n);
+        }
+    }
+}
+static void stall_trail_print(int t, unsigned n)
+{
+    a32_trail *T = Gtrails[t];
+    {
         unsigned first = n > TRAIL ? n - TRAIL : 0;   /* all it keeps: a loop longer than 8 imports showed only in part */
         for (unsigned i = first; i < n; i++) {
             unsigned s = i % TRAIL;
@@ -1825,7 +1861,7 @@ static void *stall_watch(void *arg)
         else for (int t = 0; t < nGtrails && t < 64; t++) if (Gtrails[t]) Gstall_seen[t] = __atomic_load_n(&Gtrails[t]->n, __ATOMIC_ACQUIRE);
         unsigned long gs = atomic_load(&Gguest_swaps);
         unsigned long f = gs ? gs : husk_unity_frames();
-        if (f != last) { last = f; still = 0; said = 0; continue; }
+        if (f != last) { last = f; still = 0; said = 0; if (f > 30) stall_quiet_threads(); continue; }
         if (++still >= 4 && !said) { said = 1; stall_thread_dump(); }
     }
     return NULL;

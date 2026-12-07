@@ -2632,11 +2632,40 @@ static void x_AInputQueue_attachLooper(a32dyn_cpu *c, void *d)
 }
 static void x_AInputQueue_detachLooper(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AInputQueue_detachLooper"); if (f) f(HP(c->r[0])); }
 static void x_AInputQueue_hasEvents(a32dyn_cpu *c, void *d) { int32_t (*f)(void *) = HOSTFN(int32_t (*)(void *), "AInputQueue_hasEvents"); c->r[0] = f ? (uint32_t)f(HP(c->r[0])) : 0; }
+/* What a NativeActivity game does with the input it is given, every 10 s that has some: events taken from the queue,
+ * how many were touches going down and up, and how many the game finished as handled. A game that seems not to react
+ * (Football Heroes Online at "punch") shows here whether the touches reach it and whether it takes them. */
+static _Atomic unsigned g_in_got, g_in_down, g_in_up, g_in_moves, g_in_handled, g_in_finished;
+static _Atomic int64_t g_in_last;
+static void input_note(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = ts.tv_sec, last = atomic_load(&g_in_last);
+    if (!last) { atomic_compare_exchange_strong(&g_in_last, &last, now); return; }
+    if (now - last < 10 || !atomic_compare_exchange_strong(&g_in_last, &last, now)) return;
+    unsigned got = atomic_exchange(&g_in_got, 0), dn = atomic_exchange(&g_in_down, 0), up = atomic_exchange(&g_in_up, 0);
+    unsigned mv = atomic_exchange(&g_in_moves, 0), hd = atomic_exchange(&g_in_handled, 0), fin = atomic_exchange(&g_in_finished, 0);
+    if (got || fin)
+        tl_log_line("a32: input, last %llds: %u events given to the game (%u touches down, %u up, %u moves), %u finished, %u of them as handled",
+                    (long long)(now - last), got, dn, up, mv, fin, hd);
+}
 static void x_AInputQueue_getEvent(a32dyn_cpu *c, void *d)
 {
     int32_t (*f)(void *, void **) = HOSTFN(int32_t (*)(void *, void **), "AInputQueue_getEvent");
     void *e = NULL;
     int32_t r = f ? f(HP(c->r[0]), &e) : -1;
+    if (e && r >= 0) {
+        int32_t (*ty)(void *) = HOSTFN(int32_t (*)(void *), "AInputEvent_getType");
+        int32_t (*ac)(void *) = HOSTFN(int32_t (*)(void *), "AMotionEvent_getAction");
+        atomic_fetch_add(&g_in_got, 1);
+        if (ty && ty(e) == 2 && ac) {   /* AINPUT_EVENT_TYPE_MOTION */
+            int a = ac(e) & 0xff;
+            if (a == 0 || a == 5) atomic_fetch_add(&g_in_down, 1);        /* DOWN, POINTER_DOWN */
+            else if (a == 1 || a == 6) atomic_fetch_add(&g_in_up, 1);     /* UP, POINTER_UP */
+            else if (a == 2) atomic_fetch_add(&g_in_moves, 1);
+        }
+    }
+    input_note();
     st32(c->r[1], e ? tl_a32_intern_host(e) : 0);
     c->r[0] = (uint32_t)r;
 }
@@ -2644,6 +2673,7 @@ static void x_AInputQueue_finishEvent(a32dyn_cpu *c, void *d)
 {
     void (*f)(void *, void *, int) = HOSTFN(void (*)(void *, void *, int), "AInputQueue_finishEvent");
     void *e = HP(c->r[1]);
+    if (e) { atomic_fetch_add(&g_in_finished, 1); if (c->r[2]) atomic_fetch_add(&g_in_handled, 1); }
     if (f && e) f(HP(c->r[0]), e, (int)c->r[2]);
     if (e) tl_a32_forget_host(c->r[1]);
 }
@@ -2679,12 +2709,53 @@ static void x_AAssetDir_rewind(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOS
 static void x_AAssetDir_close(a32dyn_cpu *c, void *d) { void (*f)(void *) = HOSTFN(void (*)(void *), "AAssetDir_close"); void *h = HP(c->r[0]); if (f && h) f(h); if (h) tl_a32_forget_host(c->r[0]); }
 static void x_AAsset_seek(a32dyn_cpu *c, void *d) { long (*f)(void *, long, int) = HOSTFN(long (*)(void *, long, int), "AAsset_seek"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h, (long)(int32_t)c->r[1], (int)c->r[2]) : (uint32_t)-1; }
 static void x_AAsset_getRemainingLength(a32dyn_cpu *c, void *d) { long (*f)(void *) = HOSTFN(long (*)(void *), "AAsset_getRemainingLength"); void *h = HP(c->r[0]); c->r[0] = f && h ? (uint32_t)f(h) : 0; }
+/* A compressed asset has no descriptor on Android (-1), and games then fall back to reading it as a stream. Score!'s
+ * fallback (CXGSFile_Android under CXGSFile_Buffered, fed by its async read thread) never delivers the data under Husk:
+ * all eight fonts fail before their textures, the current font stays NULL and every text measurement jumps through
+ * page 0. So for a 32-bit game a compressed asset gets a descriptor too: its inflated bytes, written once to a file in
+ * the temporary folder (named by a hash of the bytes), offset 0. The game then maps it like a stored asset, which the
+ * PC harness shows parses all of Score!'s fonts. */
+static int asset_temp_fd(void *h, long *len)
+{
+    const void *(*buf)(void *) = HOSTFN(const void *(*)(void *), "AAsset_getBuffer");
+    long (*ln)(void *) = HOSTFN(long (*)(void *), "AAsset_getLength");
+    const uint8_t *p = buf ? (const uint8_t *)buf(h) : NULL;
+    long n = ln ? ln(h) : -1;
+    if (!p || n <= 0) return -1;
+    uint64_t hash = 1469598103934665603ull;
+    for (long i = 0; i < n; i++) hash = (hash ^ p[i]) * 1099511628211ull;
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = getenv("TMP");
+    if (!dir || !*dir) dir = "/tmp";
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/husk-a32-asset-%016llx-%ld", dir, (unsigned long long)hash, n);
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+    struct stat sb;
+    if (stat(path, &sb) != 0 || (long)sb.st_size != n) {
+        char tmp[1100]; snprintf(tmp, sizeof(tmp), "%s.%d", path, (int)getpid());
+        int w = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0600);
+        if (w < 0) return -1;
+        long done = 0;
+        while (done < n) { long k = (long)write(w, p + done, (size_t)(n - done)); if (k <= 0) break; done += k; }
+        close(w);
+        if (done != n || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    }
+    *len = n;
+    return open(path, O_RDONLY | O_BINARY);
+}
 static void x_AAsset_openFileDescriptor(a32dyn_cpu *c, void *d)
 {
     int (*f)(void *, long *, long *) = HOSTFN(int (*)(void *, long *, long *), "AAsset_openFileDescriptor");
     void *h = HP(c->r[0]);
     long st = 0, ln = 0;
     int fd = f && h ? f(h, &st, &ln) : -1;
+    if (fd < 0 && h) {
+        fd = asset_temp_fd(h, &ln); st = 0;
+        static _Atomic int said;
+        if (fd >= 0 && atomic_fetch_add(&said, 1) < 4) tl_log_line("a32: compressed asset given a descriptor on its inflated copy (%ld bytes)", ln);
+    }
     if (fd >= 0) { st32(c->r[1], (uint32_t)st); st32(c->r[2], (uint32_t)ln); }
     c->r[0] = (uint32_t)fd;
 }
