@@ -22,6 +22,7 @@
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-cocos.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 void tl_fmod_install(void);
 

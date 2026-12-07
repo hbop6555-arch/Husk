@@ -1,6 +1,11 @@
 name: Build Husk IPA (WebKit pinned)
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      gc:
+        description: "Test build with the garbage collector for the Java world (HUSK_GC=1)"
+        type: boolean
+        default: false
 jobs:
   build:
     runs-on: macos-26
@@ -12,6 +17,11 @@ jobs:
       - name: Syntax check the 32-bit layer
         run: |
           xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -Isrc/translation-layer-next -Isrc/translation-layer -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion src/translation-layer-next/husk-tl-arm32.c src/translation-layer-next/husk-tl-arm32-libc.c src/translation-layer-next/husk-tl-arm32-na.c src/translation-layer-next/husk-tl-ss2012-server.c
+      - name: Syntax check the garbage collector build
+        if: ${{ inputs.gc }}
+        run: |
+          cd src/translation-layer-next
+          xcrun --sdk iphoneos clang -fsyntax-only -target arm64-apple-ios16.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -DHUSK_GC=1 -I. -I../translation-layer -I../bdwgc/include -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion husk-tl-gc.c husk-tl-gc-bdw.c husk-tl-jni.c husk-tl-dvm.c husk-tl-dvm-natives.c husk-tl-dvm-android.c husk-tl-dvm-binder.c husk-tl-dvm-proxy.c husk-tl-jni-assetstream.c husk-tl-jni-cocos.c husk-tl-jni-godot-kotlin.c husk-tl-jni-godot.c husk-tl-jni-hle.c husk-tl-jni-http.c husk-tl-jni-input.c husk-tl-jni-loop.c husk-tl-jni-minecraft.c husk-tl-jni-security.c husk-tl-jni-tls.c husk-tl-arm32.c husk-tl-unity-app.c husk-tl-bionic-ndk.c husk-tl-bionic-pthread.c husk-tl-bionic-io.c
       - name: Restore built dependencies
         uses: actions/cache/restore@v4
         with:
@@ -63,6 +73,12 @@ jobs:
           # only the iOS 26.x SDK needed this; the official build (iOS 27 SDK) keeps 15.5
           xcrun --sdk iphoneos --show-sdk-version | grep -q '^2[0-6]\.' && sed -i '' 's/iOS: "15.5"/iOS: "16.0"/' src/app/project.yml || true
           grep -n 'iOS: "1[56]' src/app/project.yml
+          # gc: build the garbage collector in (src/translation-layer-next/husk-tl-gc.h). Off unless asked for: a test build.
+          if [ "${{ inputs.gc }}" = "true" ]; then
+            perl -0pi -e 's#(\n        CLANG_CXX_LANGUAGE_STANDARD: c\+\+20\n)#$1        GCC_PREPROCESSOR_DEFINITIONS:\n          - "\$(inherited)"\n          - "HUSK_GC=1"\n#' src/app/project.yml
+            grep -n -B1 -A2 'GCC_PREPROCESSOR_DEFINITIONS' src/app/project.yml
+            grep -q 'HUSK_GC=1' src/app/project.yml
+          fi
           # android-system (fonts, CA certs) also comes from the developer's LineageOS image: copy it into the app before signing
           perl -0pi -e 's#(\[ -d "\$APP" \] \|\| \{)#rsync -a /tmp/official/Payload/Husk.app/android-system/ "\$APP/android-system/"\necho "==> android-system: \$(find "\$APP/android-system" -type f | wc -l) files"\n$1#' scripts/package_ipa.sh
           grep -n 'android-system' scripts/package_ipa.sh

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 #define NAT(fn) static bool fn(jobj *self, const jvalue *a, jvalue *ret)
 #define UNUSED (void)self; (void)a; (void)ret

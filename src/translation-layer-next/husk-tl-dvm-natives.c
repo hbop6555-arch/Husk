@@ -18,6 +18,8 @@
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
 #include <strings.h>
+#include <CoreFoundation/CoreFoundation.h>   /* before the redirect below (also included where it is used) */
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 static jvalue J(int64_t v) { jvalue r; r.j = v; return r; }
 static jvalue I(int32_t v) { jvalue r; r.j = (uint32_t)v; return r; }
@@ -50,7 +52,7 @@ NAT(Object_internalClone)
         int32_t n; const uint16_t *s = chars(self, &n); c = tl_dvm_string_u16(s, n);
     } else {
         c = dvm_new_object(self->cls);
-        if (self->nfields) { c->fields = calloc(self->nfields, sizeof(jvalue)); memcpy(c->fields, self->fields, self->nfields * sizeof(jvalue)); c->nfields = self->nfields; }
+        if (self->nfields) { c->fields = husk_gc_obj((size_t)self->nfields * sizeof(jvalue), true); memcpy(c->fields, self->fields, self->nfields * sizeof(jvalue)); c->nfields = self->nfields; }
     }
     c->refs = 1u << 30;
     *ret = L(c);
@@ -297,6 +299,16 @@ NAT(System_arraycopy)
     uint32_t sl = so ? src->oarr.len : src->arr.len, dl = dobj ? dst->oarr.len : dst->arr.len;
     if (sp < 0 || dp < 0 || n < 0 || (uint32_t)sp + (uint32_t)n > sl || (uint32_t)dp + (uint32_t)n > dl)
         return dvm_throw("java/lang/ArrayIndexOutOfBoundsException", "arraycopy: src %u+%d, dst %u+%d, length %d", sl, sp, dl, dp, n);
+#if HUSK_GC
+    /* Within one array, moved a reference at a time through a general register: memmove carries them in vector registers, and one
+       whose old slot is already overwritten and whose new slot is not yet written must be somewhere the collector looks. */
+    if (so && src == dst) {
+        jobj *volatile *v = (jobj *volatile *)dst->oarr.v;
+        if (dp < sp) for (int32_t i = 0; i < n; i++) v[dp + i] = v[sp + i];
+        else if (dp > sp) for (int32_t i = n; i-- > 0;) v[dp + i] = v[sp + i];
+        return true;
+    }
+#endif
     if (so) memmove(dst->oarr.v + dp, src->oarr.v + sp, (size_t)n * sizeof(jobj *));
     else memmove((uint8_t *)dst->arr.data + (size_t)dp * dst->arr.esz, (uint8_t *)src->arr.data + (size_t)sp * src->arr.esz, (size_t)n * src->arr.esz);
     return true;
@@ -570,7 +582,11 @@ NAT(VMR_classPath) { UNUSED; *ret = L(dvm_new_string_utf8("")); return true; }
 
 /* ================================================================== Thread */
 
+#if HUSK_GC
+#define t_thread (*(jobj **)husk_gc_thread_slot(HUSK_GC_SLOT_THREAD))   /* where the collector sees it: thread-local variables are not scanned */
+#else
 static _Thread_local jobj *t_thread;
+#endif
 static pthread_mutex_t g_tid_lock = PTHREAD_MUTEX_INITIALIZER;
 
 jobj *dvm_current_thread(void)
@@ -714,6 +730,7 @@ typedef struct { jobj *thread; } start_arg;
 static void *thread_main(void *p)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
+    husk_gc_thread();
     start_arg *s = p;
     t_thread = s->thread;
     free(s);
@@ -1664,7 +1681,7 @@ NAT(U_getAndSetInt) { (void)self; *ret = I(atomic_exchange((_Atomic int32_t *)un
 NAT(U_getAndSetLong) { (void)self; *ret = J(atomic_exchange((_Atomic int64_t *)unsafe_place(a[0].l, a[1].j, 8), a[2].j)); return true; }
 NAT(U_getAndSetObject) { (void)self; *ret = L(atomic_exchange((_Atomic(void *) *)unsafe_place(a[0].l, a[1].j, 8), a[2].l)); return true; }
 NAT(U_fence) { UNUSED; atomic_thread_fence(memory_order_seq_cst); return true; }
-NAT(U_allocateMemory) { (void)self; *ret = J((int64_t)(uintptr_t)malloc((size_t)a[0].j)); return true; }
+NAT(U_allocateMemory) { (void)self; *ret = J((int64_t)(uintptr_t)husk_raw_malloc((size_t)a[0].j)); return true; }   /* raw bytes: no references live there */
 NAT(U_freeMemory) { (void)self; (void)ret; free((void *)(uintptr_t)a[0].j); return true; }
 NAT(U_park)
 {

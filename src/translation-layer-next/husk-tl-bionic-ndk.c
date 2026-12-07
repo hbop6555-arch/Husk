@@ -28,6 +28,7 @@
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
 #include "husk-tl-jni.h"
+#include "husk-tl-gc.h"
 
 /* ---------------------------------------------------------------- looper */
 
@@ -848,6 +849,7 @@ static void *b_ANativeWindow_fromSurface(void *env, void *surface)
     if (tex) {
         tl_nwindow *w = calloc(1, sizeof(*w));
         atomic_store(&w->refs, 1); w->format = 1; w->texture = tl_jni_ref(tex);
+        husk_gc_pin(tex);         /* held from memory the collector does not scan */
         jobj *sz = tl_jni_call(tex, "huskSize", "()[I", NULL).l;
         if (tl_jni_pending()) tl_jni_clear();
         if (sz && sz->arr.len >= 2) { w->width = ((int32_t *)sz->arr.data)[0]; w->height = ((int32_t *)sz->arr.data)[1]; }
@@ -861,7 +863,7 @@ static void b_ANativeWindow_acquire(tl_nwindow *w) { if (w) atomic_fetch_add(&w-
 static void b_ANativeWindow_release(tl_nwindow *w)
 {
     if (!w) return;
-    if (atomic_fetch_sub(&w->refs, 1) == 1 && w != &g_window) { free(w->bits); free(w); }
+    if (atomic_fetch_sub(&w->refs, 1) == 1 && w != &g_window) { husk_gc_unpin(w->texture); free(w->bits); free(w); }
 }
 /* software drawing (ANativeWindow_lock): only texture windows have a buffer the app can write */
 typedef struct { int32_t width, height, stride, format; void *bits; uint32_t reserved[6]; } tl_nwbuffer;

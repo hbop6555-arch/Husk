@@ -80,6 +80,8 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/../../build/ios-arm64/include/dynarmic-src"
+          # The garbage collector's own headers (src/bdwgc), used only by a build made with HUSK_GC=1.
+          - "$(SRCROOT)/../bdwgc/include"
         CLANG_CXX_LANGUAGE_STANDARD: c++20
         # XcodeGen links the dylib by -l, so the linker needs a library search
         # path (not just the framework search path it infers from the file).

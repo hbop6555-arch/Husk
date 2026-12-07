@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 void tl_log_line(const char *fmt, ...);
 
@@ -352,6 +353,7 @@ static void dispatch(ev *e)
 
 static void *looper_thread(void *arg)
 {
+    husk_gc_thread();
     looper *l = arg;
     t_looper = l;
     pthread_setname_np(l->name);

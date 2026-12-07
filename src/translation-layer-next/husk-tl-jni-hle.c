@@ -23,6 +23,7 @@
 #include "husk-tl-arm32.h"
 #include "husk-tl-ld.h"
 #include "husk-tl-dexindex.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 /* ------------------------------------------------------------------ state */
 

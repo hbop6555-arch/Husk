@@ -22,6 +22,7 @@
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-jni.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 const char *tl_path_resolve(const char *path, char *buf, size_t n);
 

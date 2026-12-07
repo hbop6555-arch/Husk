@@ -17,6 +17,7 @@
 
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-jni-internal.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 void tl_log_line(const char *fmt, ...);
 

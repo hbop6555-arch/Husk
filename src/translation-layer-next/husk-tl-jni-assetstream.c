@@ -18,6 +18,7 @@
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 #define AM "android/content/res/AssetManager"
 #define AFD "android/content/res/AssetFileDescriptor"

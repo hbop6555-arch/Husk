@@ -15,6 +15,7 @@
  */
 #define _DARWIN_C_SOURCE
 #include "husk-tl-bionic.h"
+#include "husk-tl-gc.h"
 #include "husk-tl-ld.h"
 
 #include <errno.h>
@@ -430,7 +431,7 @@ void tl_thread_altstack(void)
     stack_t old;
     if (sigaltstack(NULL, &old) == 0 && !(old.ss_flags & SS_DISABLE)) return;
     stack_t ss = { .ss_sp = malloc(64 << 10), .ss_size = 64 << 10, .ss_flags = 0 };
-    if (ss.ss_sp) sigaltstack(&ss, NULL);
+    if (ss.ss_sp && sigaltstack(&ss, NULL) == 0) husk_gc_altstack();       /* the collector, when built in, scans it too */
 }
 static void *start_thunk(void *p)
 {

@@ -17,6 +17,7 @@
 /* ---------------------------------------------------------------- types */
 
 #include "husk-tl-jni-internal.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 const tl_dvm_hooks *tl_dvm;
 
@@ -160,7 +161,7 @@ void tl_jni_alloc_report(uint64_t *objs, uint64_t *bytes, char *top, size_t topn
 static jobj *obj_alloc(uint8_t kind, tl_jclass *cls)
 {
     alloc_note(cls, sizeof(jobj), 1);
-    jobj *o = calloc(1, sizeof(*o));
+    jobj *o = husk_gc_obj(sizeof(*o), true);
     o->refs = 1;
     o->kind = kind;
     o->cls = cls;
@@ -277,7 +278,7 @@ jobj *tl_jni_new_object(tl_jclass *cls)
     jobj *o = obj_alloc(TL_K_OBJECT, cls);
     if (tl_dvm && cls && cls->dvm) {
         uint32_t n = tl_dvm->instance_slots(cls);
-        if (n) { o->fields = calloc(n, sizeof(jvalue)); o->nfields = n; alloc_note(cls, (uint64_t)n * sizeof(jvalue), 0); }
+        if (n) { o->fields = husk_gc_obj((size_t)n * sizeof(jvalue), true); o->nfields = n; alloc_note(cls, (uint64_t)n * sizeof(jvalue), 0); }
     }
     return o;
 }
@@ -286,8 +287,11 @@ jobj *tl_jni_new_string(const char *utf8)
 {
     t_ccaller = __builtin_return_address(0);
     jobj *o = obj_alloc(TL_K_STRING, tl_jni_class("java/lang/String"));
-    o->str.utf8 = strdup(utf8 ? utf8 : "");
-    alloc_note(o->cls, strlen(o->str.utf8) + 1, 0);
+    if (!utf8) utf8 = "";
+    size_t ul = strlen(utf8);
+    o->str.utf8 = husk_gc_obj(ul + 1, false);
+    memcpy(o->str.utf8, utf8, ul);
+    alloc_note(o->cls, ul + 1, 0);
     return o;
 }
 
@@ -305,7 +309,7 @@ jobj *tl_jni_new_prim_array(char etype, uint32_t len)
     char cn[4] = { '[', etype, 0 };
     jobj *o = obj_alloc(TL_K_PRIM_ARRAY, tl_jni_class(cn));
     o->arr.esz = esz_of(etype); o->arr.etype = etype; o->arr.len = len;
-    o->arr.data = calloc(len ? len : 1, o->arr.esz);
+    o->arr.data = husk_gc_obj((size_t)(len ? len : 1) * o->arr.esz, etype == 'J');   /* a long[] can hold addresses: scanned */
     alloc_note(o->cls, (uint64_t)(len ? len : 1) * o->arr.esz, 0);
     return o;
 }
@@ -317,7 +321,7 @@ jobj *tl_jni_new_obj_array(tl_jclass *elem, uint32_t len)
     snprintf(cn, sizeof(cn), "[L%s;", elem ? elem->name : "java/lang/Object");
     jobj *o = obj_alloc(TL_K_OBJ_ARRAY, tl_jni_class(cn));
     o->oarr.len = len;
-    o->oarr.v = calloc(len ? len : 1, sizeof(jobj *));
+    o->oarr.v = husk_gc_obj((size_t)(len ? len : 1) * sizeof(jobj *), true);
     alloc_note(o->cls, (uint64_t)(len ? len : 1) * sizeof(jobj *), 0);
     return o;
 }
@@ -542,7 +546,7 @@ static jvalue *field_slot(jobj *o, tl_jfield *f)
     }
     if (f->index >= o->nfields) {
         uint32_t n = f->index + 8;
-        o->fields = realloc(o->fields, n * sizeof(jvalue));
+        o->fields = husk_gc_obj_resize(o->fields, n * sizeof(jvalue), true);
         memset(o->fields + o->nfields, 0, (n - o->nfields) * sizeof(jvalue));
         o->nfields = n;
     }
@@ -581,7 +585,11 @@ jvalue tl_jni_get_static(const char *cls, const char *name, const char *sig)
 
 /* ------------------------------------------------------------- exceptions */
 
+#if HUSK_GC
+#define t_pending (*(jobj **)husk_gc_thread_slot(HUSK_GC_SLOT_PENDING))   /* where the collector sees it: thread-local variables are not scanned */
+#else
 static __thread jobj *t_pending;
+#endif
 
 void tl_jni_throw(const char *cls, const char *msg)
 {
@@ -712,9 +720,9 @@ static bool string_init_in_place(jobj *self, tl_jmeth *m, const jvalue *args)
     if (!dvm_string_init(m->sig, args, &r) || !r.l) return true;           /* the exception is pending */
     jobj *str = r.l;
     self->kind = TL_K_STRING; self->cls = str->cls;
-    self->str.utf8 = strdup(str->str.utf8 ? str->str.utf8 : "");
+    { const char *su = str->str.utf8 ? str->str.utf8 : ""; size_t sl = strlen(su); self->str.utf8 = husk_gc_obj(sl + 1, false); memcpy(self->str.utf8, su, sl); }
     self->str.len16 = str->str.len16; self->str.u16 = NULL;
-    if (str->str.u16) { self->str.u16 = malloc((size_t)str->str.len16 * 2 + 2); memcpy(self->str.u16, str->str.u16, (size_t)str->str.len16 * 2); self->str.u16[str->str.len16] = 0; }
+    if (str->str.u16) { self->str.u16 = husk_gc_obj((size_t)str->str.len16 * 2 + 2, false); memcpy(self->str.u16, str->str.u16, (size_t)str->str.len16 * 2); }
     tl_jni_unref(str);
     return true;
 }
@@ -822,8 +830,9 @@ static void jni_ExceptionClear(void *env) { if (t_pending && g_trace >= 2) { tl_
 static void jni_FatalError(void *env, const char *msg) { (void)env; tl_log_line("jni: FatalError: %s", msg); abort(); }
 static int32_t jni_PushLocalFrame(void *env, int32_t cap) { (void)env; (void)cap; return 0; }
 static jo jni_PopLocalFrame(void *env, jo r) { (void)env; return r; }
-static jo jni_NewGlobalRef(void *env, jo o) { (void)env; return tl_jni_ref(o); }
-static void jni_DeleteGlobalRef(void *env, jo o) { (void)env; tl_jni_unref(o); }
+/* A global reference is kept by native code where the collector does not look (its own heap): pinned until deleted. */
+static jo jni_NewGlobalRef(void *env, jo o) { (void)env; husk_gc_pin(o); return tl_jni_ref(o); }
+static void jni_DeleteGlobalRef(void *env, jo o) { (void)env; husk_gc_unpin(o); tl_jni_unref(o); }
 static void jni_DeleteLocalRef(void *env, jo o) { (void)env; tl_jni_unref(o); }
 static uint8_t jni_IsSameObject(void *env, jo a, jo b) { (void)env; return a == b; }
 static jo jni_NewLocalRef(void *env, jo o) { (void)env; return tl_jni_ref(o); }
@@ -1216,16 +1225,17 @@ static void jni_SetObjectArrayElement(void *env, jo a, int32_t i, jo v)
 
 #define GEN_ARRAYS(T, CT, K) \
     static jo jni_New##T##Array(void *env, int32_t len) { (void)env; return tl_jni_new_prim_array(K, (uint32_t)len); } \
-    static CT *jni_Get##T##ArrayElements(void *env, jo a, uint8_t *copy) { (void)env; if (copy) *copy = 0; return a ? a->arr.data : NULL; } \
-    static void jni_Release##T##ArrayElements(void *env, jo a, CT *e, int32_t mode) { (void)env; (void)a; (void)e; (void)mode; } \
+    static CT *jni_Get##T##ArrayElements(void *env, jo a, uint8_t *copy) { (void)env; if (copy) *copy = 0; husk_gc_pin(a); return a ? a->arr.data : NULL; } \
+    static void jni_Release##T##ArrayElements(void *env, jo a, CT *e, int32_t mode) { (void)env; (void)e; if (mode != 1) husk_gc_unpin(a); /* 1 is JNI_COMMIT: still held */ } \
     static void jni_Get##T##ArrayRegion(void *env, jo a, int32_t s, int32_t n, CT *buf) { (void)env; \
         if (a && s >= 0 && n >= 0 && (uint32_t)(s + n) <= a->arr.len) memcpy(buf, (CT *)a->arr.data + s, (size_t)n * sizeof(CT)); } \
     static void jni_Set##T##ArrayRegion(void *env, jo a, int32_t s, int32_t n, const CT *buf) { (void)env; \
         if (a && s >= 0 && n >= 0 && (uint32_t)(s + n) <= a->arr.len) memcpy((CT *)a->arr.data + s, buf, (size_t)n * sizeof(CT)); }
 PRIM_ARRAYS(GEN_ARRAYS)
 
-static void *jni_GetPrimitiveArrayCritical(void *env, jo a, uint8_t *copy) { (void)env; if (copy) *copy = 0; return a ? a->arr.data : NULL; }
-static void jni_ReleasePrimitiveArrayCritical(void *env, jo a, void *p, int32_t mode) { (void)env; (void)a; (void)p; (void)mode; }
+/* The elements themselves, not a copy: the array is pinned while native code has them (it may keep the pointer in its own heap). */
+static void *jni_GetPrimitiveArrayCritical(void *env, jo a, uint8_t *copy) { (void)env; if (copy) *copy = 0; husk_gc_pin(a); return a ? a->arr.data : NULL; }
+static void jni_ReleasePrimitiveArrayCritical(void *env, jo a, void *p, int32_t mode) { (void)env; (void)p; if (mode != 1) husk_gc_unpin(a); }
 static const uint16_t *jni_GetStringCritical(void *env, jo s, uint8_t *copy) { return jni_GetStringChars(env, s, copy); }
 static void jni_ReleaseStringCritical(void *env, jo s, const uint16_t *c) { jni_ReleaseStringChars(env, s, c); }
 
@@ -1324,7 +1334,7 @@ static const void *g_vm_fns[8] = { NULL, NULL, NULL, vm_DestroyJavaVM, vm_Attach
 static int32_t jni_GetJavaVM(void *env, void **vm) { (void)env; *vm = &g_vm; return 0; }
 
 void *tl_jni_vm(void) { tl_jni_init(); return &g_vm; }
-void *tl_jni_env(void) { tl_jni_init(); return &g_env; }
+void *tl_jni_env(void) { tl_jni_init(); husk_gc_thread(); return &g_env; }
 
 #define SLOT(n, fn) g_env_fns[n] = (const void *)(fn)
 #define CALL_SLOTS(base, T) \

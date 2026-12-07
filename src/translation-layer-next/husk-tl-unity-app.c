@@ -45,6 +45,7 @@ static char g_geode_zip[1024], g_geode_launcher[1024];
 #include "husk-tl-nativeactivity.h"
 #include "husk-tl-gtasa.h"
 #include "husk-tl-vulkan.h"
+#include "husk-tl-gc.h"
 
 void tl_hle_set_ca_bundle(const char *path);
 extern int tl_log_sink_fd;
@@ -239,6 +240,7 @@ static void *heartbeat_thread(void *arg)
             char sites[1600];
             tl_jni_alloc_sites(sites, sizeof(sites));
             if (sites[0]) tl_log_line("mem: made by: %s", sites);
+            { char gs[400]; husk_gc_stats(gs, sizeof(gs)); if (gs[0]) tl_log_line("mem: %s", gs); }   /* the collector, when built in */
         }
         { extern volatile struct { uint64_t count, x21, impl, mask; } tl_va_clobber;
           static uint64_t seen;

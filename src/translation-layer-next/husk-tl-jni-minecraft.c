@@ -30,6 +30,7 @@
 #include "husk-tl-dexindex.h"
 #include "husk-tl-gameactivity.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 static struct {
     char pkg[128], apk[1024], data[512], files[600], ext[700], prefs[700];

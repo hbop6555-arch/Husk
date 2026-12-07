@@ -27,6 +27,7 @@
 #include "husk-tl-egl.h"
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 void tl_nwindow_configure(int w, int h, void *layer);
 void *tl_nwindow_get(void);
@@ -502,6 +503,7 @@ static void *gl_main(void *arg);
 NAT(N_startGL)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
+    husk_gc_thread();
     (void)self; (void)ret;
     if (A.gl_started) return true;
     A.gl_version = a[2].i; A.gl_view = a[0].l;
@@ -856,12 +858,12 @@ NAT(EN_swap)
     if (fb && bindFb) bindFb(0x8D40, 0);
     if (c->readback) {
         getIntegerv(0x0D05, &pack);
-        s->px = realloc(s->px, (size_t)s->w * s->h * 4);
+        s->px = husk_raw_realloc(s->px, (size_t)s->w * s->h * 4);
         pixelStore(0x0D05, 4);
         readPixels(0, 0, s->w, s->h, 0x1908, 0x1401, s->px);
         pixelStore(0x0D05, pack);
         pthread_mutex_lock(&E2.lk);
-        E2.px = realloc(E2.px, (size_t)s->w * s->h * 4);
+        E2.px = husk_raw_realloc(E2.px, (size_t)s->w * s->h * 4);
         memcpy(E2.px, s->px, (size_t)s->w * s->h * 4);
         E2.pw = s->w; E2.ph = s->h; E2.tex = 0;
     } else {
@@ -942,7 +944,7 @@ void tl_javaapp_app_pixels(const void *px, int w, int h)
     pthread_mutex_lock(&E2.lk);
     if (!px) { E2.on = false; E2.seq++; pthread_mutex_unlock(&E2.lk); return; }
     size_t n = (size_t)w * h * 4;
-    if (E2.pw != w || E2.ph != h || !E2.px) E2.px = realloc(E2.px, n);
+    if (E2.pw != w || E2.ph != h || !E2.px) E2.px = husk_raw_realloc(E2.px, n);
     if (E2.px) memcpy(E2.px, px, n);
     E2.pw = w; E2.ph = h; E2.tex = 0;
     E2.x = 0; E2.y = 0; E2.w = A.cfg.width; E2.h = A.cfg.height;
@@ -959,6 +961,7 @@ static bool app_frame_on(void) { pthread_mutex_lock(&E2.lk); bool q = E2.on; pth
 static void *gl_main(void *arg)
 {
     (void)arg;
+    husk_gc_thread();
     pthread_setname_np("GLThread");
     EGLDisplay (*getDisplay)(void *) = tl_egl_resolve("eglGetDisplay");
     unsigned (*initialize)(EGLDisplay, EGLint *, EGLint *) = tl_egl_resolve("eglInitialize");
@@ -1198,6 +1201,7 @@ static void log_pending_stack(void)
 static void *app_main(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
+    husk_gc_thread();
     (void)arg;
     pthread_setname_np("main");
     jvalue r;

@@ -16,6 +16,7 @@
 #include "husk-tl-internal.h"
 #include "husk-tl-arm32.h"
 #include "husk-tl-ld.h"
+#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 int g_dvm_trace;
 void tl_dvm_set_trace(int level) { g_dvm_trace = level; }
@@ -157,7 +158,7 @@ static bool open_path(const char *path)
         FILE *f = fopen(path, "rb");
         if (!f) return false;
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        uint8_t *b = malloc((size_t)n);
+        uint8_t *b = husk_raw_malloc((size_t)n);          /* a DEX's bytes hold no references: not memory the collector scans */
         bool ok = fread(b, 1, (size_t)n, f) == (size_t)n;
         fclose(f);
         return ok && dex_add(b, (size_t)n, path);
@@ -177,7 +178,7 @@ static bool open_path(const char *path)
            copied, since dropping an app frees them. */
         const uint8_t *copy;
         if (!owned && g_nboot_dex < 0) { copy = data; mapped = true; }
-        else { uint8_t *c = malloc(len); memcpy(c, data, len); if (owned) free((void *)data); copy = c; }
+        else { uint8_t *c = husk_raw_malloc(len); memcpy(c, data, len); if (owned) free((void *)data); copy = c; }
         char label[96];
         const char *slash = strrchr(path, '/');
         snprintf(label, sizeof(label), "%s!%s", slash ? slash + 1 : path, name);
@@ -207,10 +208,16 @@ static uint16_t *mutf8_to_u16(const char *s, int32_t *n)
     return o;
 }
 
-/* UTF-16 to UTF-8 (surrogate pairs joined; U+0000 as C0 80). */
+/* UTF-16 to UTF-8 (surrogate pairs joined; U+0000 as C0 80), as the text a string object owns: sized exactly. */
 static char *u16_to_utf8(const uint16_t *s, int32_t n)
 {
-    char *o = malloc((size_t)n * 3 + 1);
+    size_t need = 1;
+    for (int32_t i = 0; i < n; i++) {
+        uint32_t c = s[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000) { need += 4; i++; }
+        else need += c == 0 ? 2 : c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+    }
+    char *o = husk_gc_obj(need, false);
     size_t k = 0;
     for (int32_t i = 0; i < n; i++) {
         uint32_t c = s[i];
@@ -228,11 +235,11 @@ static char *u16_to_utf8(const uint16_t *s, int32_t n)
     return o;
 }
 
-/* Standard UTF-8 to UTF-16 (four-byte sequences become surrogate pairs). */
+/* Standard UTF-8 to UTF-16 (four-byte sequences become surrogate pairs), as the characters a string object owns. */
 static uint16_t *utf8_to_u16(const char *s, int32_t *n)
 {
     size_t cap = strlen(s) + 1;
-    uint16_t *o = malloc(cap * 2);
+    uint16_t *o = husk_gc_obj(cap * 2, false);
     int32_t k = 0;
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
@@ -269,7 +276,7 @@ jobj *tl_dvm_string_u16(const uint16_t *s, int32_t n)
     jobj *o = tl_jni_new_string("");
     free(o->str.utf8);
     o->str.utf8 = u16_to_utf8(s, n);
-    o->str.u16 = malloc((size_t)(n ? n : 1) * 2);
+    o->str.u16 = husk_gc_obj((size_t)(n ? n : 1) * 2, false);
     if (n) memcpy(o->str.u16, s, (size_t)n * 2);
     o->str.len16 = n;
     o->refs = 1u << 30;
@@ -628,7 +635,7 @@ jvalue *dvm_slots(jobj *o)
     dvm_class *c = dvm_class_of(jc);
     uint32_t n = c ? c->nslots : 0;
     if (!n) n = 1;
-    jvalue *f = calloc(n, sizeof(jvalue));
+    jvalue *f = husk_gc_obj((size_t)n * sizeof(jvalue), true);
     pthread_mutex_lock(&g_lock);
     bool mine = !o->fields;
     if (mine) { __atomic_store_n(&o->fields, f, __ATOMIC_RELEASE); __atomic_store_n(&o->nfields, n, __ATOMIC_RELEASE); f = NULL; }
@@ -648,7 +655,7 @@ jvalue *dvm_grow_slots(jobj *o, uint32_t need)
         dvm_class *c = dvm_class_of(o->kind == TL_K_CLASS ? g_class_class : o->cls);
         uint32_t nn = need;
         if (c && c->nslots > nn) nn = c->nslots;
-        jvalue *f = calloc(nn, sizeof(jvalue));
+        jvalue *f = husk_gc_obj((size_t)nn * sizeof(jvalue), true);
         if (o->fields && o->nfields) memcpy(f, o->fields, (size_t)o->nfields * sizeof(jvalue));
         __atomic_store_n(&o->fields, f, __ATOMIC_RELEASE);
         __atomic_store_n(&o->nfields, nn, __ATOMIC_RELEASE);
@@ -788,7 +795,7 @@ static mon *monitor_of(jobj *o)
 {
     mon *m = o->monitor;
     if (m) return m;
-    mon *n = calloc(1, sizeof(*n));
+    mon *n = husk_gc_obj(sizeof(*n), false);
     pthread_mutex_init(&n->mu, NULL);
     pthread_cond_init(&n->cv, NULL);
     pthread_mutex_lock(&g_lock);
@@ -1022,6 +1029,7 @@ static bool watch_hit(const char *w, const dvm_method *m)
 
 bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
+    if (!t_depth) husk_gc_thread();                  /* a thread entering Java: the collector must know its stack */
     if (t_depth < 8192) { t_frames[t_depth] = m; t_pcs[t_depth] = 0; }
     t_depth++;
     /* past 8000 frames: StackOverflowError, which is made with calls of its own, so those get 200 frames more (a deeper one
@@ -2152,6 +2160,7 @@ bool tl_dvm_start(const char *const *boot, int nboot)
     dvm_natives_init();
     tl_dvm = &k_hooks;
     g_running = true;
+    husk_gc_runtime_up();                            /* objects made from here on are the collector's to free */
     /* classes declared before the runtime started (Husk's own Java world): those it has bytecode for become its */
     tl_jni_each_declared(reattach);
     /* The core classes, linked in the order everything else leans on. */
@@ -2326,7 +2335,7 @@ static bool DexFile_openInMemory(jobj *self, const jvalue *a, jvalue *ret)
             if (addr) { src = (const uint8_t *)(uintptr_t)dvm_slots(bb)[addr->slot].j + st; len = (size_t)(en - st); }
         }
         if (!src || !len) continue;
-        uint8_t *copy = malloc(len);
+        uint8_t *copy = husk_raw_malloc(len);
         memcpy(copy, src, len);
         char label[64]; snprintf(label, sizeof(label), "memory-%d.dex", g_ndex);
         /* TL_DEX_DUMP=<dir>: keep a copy of each dex an app loads from memory, to look at */

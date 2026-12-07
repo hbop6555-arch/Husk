@@ -36,6 +36,7 @@
 #include "husk-tl-xmem.h"
 #include "husk-tl-arm32-dyn.h"
 #include "husk-tl-arm32-x.h"
+#include "husk-tl-gc.h"
 
 void *tl_nwindow_get(void);
 void husk_release_unused_compressed_heap(void);   /* husk-tl-bionic-io.c */
@@ -321,6 +322,7 @@ void tl_a32_reset(void)
     Gnhand = 1;
     nGfree = 0;
     nM = 0;
+    husk_gc_guest32(false);
     Gue3 = false;
     { void a32x_new_game(void); a32x_new_game(); }
     nHptr = 1;
@@ -1612,6 +1614,7 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
     nM++;
     Gused = true;
     tl_log_line("a32: mapped %s at guest %#x (%u KiB), %d imports", name, base, need / 1024, Gnimp);
+    husk_gc_guest32(true);        /* this game's native code holds Java objects only through the handle tables here: safe to collect */
     if (name && (strstr(name, "UnrealEngine3") || strstr(name, "libUE3"))) Gue3 = true;
     (void)nneeded; (void)needed; (void)soname;
     return true;
