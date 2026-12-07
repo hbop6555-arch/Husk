@@ -2289,8 +2289,86 @@ NAT(Message_peekData)
     return !tl_jni_pending();
 }
 
+/* Gamevil's NexusFont (Soccer Superstars) without its garbage. The game's native code calls GFA_SetString and then
+ * GFA_GetWordwrapPositionEx for every label, every frame, and both cut Strings with substring: v20's allocation sampler
+ * charged them ~35,000 Strings a second, and with no collector Husk's memory grew from 0.6 to 2.8 GiB in five minutes until
+ * iOS killed the game. Same results, no new Strings:
+ * - GFA_SetString(s, n): g_strConv = s, or s.substring(0, n) when 0 < n < s.length(). The texts come from NewStringUTF,
+ *   whose cache hands back the same String for the same text, so each (s, n) substring is made once and remembered.
+ *   (Strings are never freed, so the remembered ones stay valid; a collector would have to treat this table as roots.)
+ * - GFA_GetWordwrapPositionEx(width, out): the game's loop breaks g_strConv into lines with Paint.breakText(String) and
+ *   then continues on substring(break, length); here breakText(CharSequence, start, end, ...) walks the same text by
+ *   index, giving the same breaks (Husk's breakText(String) is that call from 0). */
+#define NEXUS "com/gamevil/nexus2/NexusFont"
+static struct { jobj *s; int32_t n; jobj *sub; } g_nexus_memo[4096];
+static pthread_mutex_t g_nexus_lk = PTHREAD_MUTEX_INITIALIZER;
+NAT(NexusFont_SetString)
+{
+    (void)self;
+    jobj *s = a[0].l; int32_t n = a[1].i;
+    jvalue v; v.l = s;
+    if (n > 0) {
+        if (!s) return npe("String");
+        int32_t len = tl_jni_call(s, "length", "()I", NULL).i;
+        if (tl_jni_pending()) return false;
+        if (n < len) {
+            uintptr_t h = (((uintptr_t)s >> 4) * 31u + (uint32_t)n) & 4095u;
+            jobj *sub = NULL;
+            pthread_mutex_lock(&g_nexus_lk);
+            if (g_nexus_memo[h].s == s && g_nexus_memo[h].n == n) sub = g_nexus_memo[h].sub;
+            pthread_mutex_unlock(&g_nexus_lk);
+            if (!sub) {
+                jvalue ab[2]; ab[0].i = 0; ab[1].i = n;
+                sub = tl_jni_call(s, "substring", "(II)Ljava/lang/String;", ab).l;
+                if (tl_jni_pending()) return false;
+                pthread_mutex_lock(&g_nexus_lk);
+                g_nexus_memo[h].s = s; g_nexus_memo[h].n = n; g_nexus_memo[h].sub = sub;
+                pthread_mutex_unlock(&g_nexus_lk);
+            }
+            v.l = sub;
+        }
+    }
+    tl_jni_set_static(NEXUS, "g_strConv", "Ljava/lang/String;", v);
+    (void)ret;
+    return !tl_jni_pending();
+}
+static int32_t nexus_break(jobj *paint, jobj *s, int32_t start, int32_t end, float width)
+{
+    jvalue b[6]; memset(b, 0, sizeof(b));
+    b[0].l = s; b[1].i = start; b[2].i = end; b[3].z = 1; b[4].f = width; b[5].l = NULL;
+    return tl_jni_call(paint, "breakText", "(Ljava/lang/CharSequence;IIZF[F)I", b).i;
+}
+NAT(NexusFont_GetWordwrapPositionEx)
+{
+    (void)self;
+    float width = a[0].f; jobj *out = a[1].l;
+    jobj *s = tl_jni_get_static(NEXUS, "g_strConv", "Ljava/lang/String;").l;
+    jobj *paint = tl_jni_get_static(NEXUS, "g_gfaPaint", "Landroid/graphics/Paint;").l;
+    if (tl_jni_pending()) return false;
+    if (!s) return npe("g_strConv");
+    if (!paint) return npe("g_gfaPaint");
+    int32_t len = tl_jni_call(s, "length", "()I", NULL).i;
+    if (tl_jni_pending()) return false;
+    int32_t start = 0, rem = len, lines = 0, total = 0;
+    int32_t b = nexus_break(paint, s, 0, len, width);
+    if (tl_jni_pending()) return false;
+    while (rem > 0 && b > 0 && b < rem) {             /* the game's own loop, by index instead of by substring */
+        b = nexus_break(paint, s, start, len, width);
+        if (tl_jni_pending()) return false;
+        start += b; rem = len - start; total += b;
+        if (out && out->kind == TL_K_PRIM_ARRAY && out->arr.esz == 4 && (uint32_t)lines < out->arr.len) ((int32_t *)out->arr.data)[lines] = total;
+        lines++;
+    }
+    ret->i = lines;
+    return true;
+}
+
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, NEXUS)) {
+        if (!strcmp(name, "GFA_SetString") && !strcmp(sig, "(Ljava/lang/String;I)V")) return NexusFont_SetString;
+        if (!strcmp(name, "GFA_GetWordwrapPositionEx") && !strcmp(sig, "(F[I)I")) return NexusFont_GetWordwrapPositionEx;
+    }
     if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
