@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include "husk-tl-jni.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -39,8 +40,85 @@ static uint32_t hash_str(const char *s) { uint32_t h = 2166136261u; while (*s) {
  * that makes objects every frame grows without bound, and this names the class that does it. Counts are best effort (racy). */
 static _Atomic uint64_t g_alloc_n, g_alloc_b;
 static struct { tl_jclass *_Atomic c; _Atomic uint64_t n, b; } g_acls[512];
+
+/* ...and by where: the Java method that made the object, the nearest app method above it (with its line), and for one made
+ * from native code the game's own caller (a 32-bit import's return address) or Husk's C function. The class counts say
+ * "java/lang/String x5000"; this says which line of the game, or which part of Husk, keeps making them. */
+bool tl_dvm_alloc_site(const void **top, const void **app, uint32_t *app_pc);
+const char *tl_dvm_method_label(const void *m, bool with_pc, uint32_t pc, char *buf, size_t n);
+uint32_t tl_a32_import_caller(void);
+const char *tl_a32_where(uint32_t va, char *buf, size_t n);
+static _Thread_local void *t_ccaller;   /* Husk's C function that asked tl_jni_new_* for this object */
+#define NSITE 1024
+typedef struct { const void *top, *app, *cc; uint32_t pc, guest; tl_jclass *cls; uint64_t n, b; } asite;
+static asite g_site[NSITE];
+static uint64_t g_site_lost;
+static pthread_mutex_t g_site_lk = PTHREAD_MUTEX_INITIALIZER;
+static void site_note(tl_jclass *cls, uint64_t bytes, int count)
+{
+    const void *top = NULL, *app = NULL; uint32_t pc = 0;
+    if (tl_dvm) tl_dvm_alloc_site(&top, &app, &pc);
+    uint32_t guest = tl_a32_import_caller();
+    const void *cc = (top || guest) ? NULL : t_ccaller;
+    uint64_t h = (uint64_t)(uintptr_t)top * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)app * 0xC2B2AE3D27D4EB4Full
+               ^ ((uint64_t)pc << 32 | guest) * 0x165667B19E3779F9ull ^ (uint64_t)(uintptr_t)cc ^ (uint64_t)(uintptr_t)cls;
+    pthread_mutex_lock(&g_site_lk);
+    for (int i = 0; i < 16; i++) {
+        asite *s = &g_site[(h + (uint64_t)i) & (NSITE - 1)];
+        if (!s->n && !s->b) { s->top = top; s->app = app; s->cc = cc; s->pc = pc; s->guest = guest; s->cls = cls; }
+        else if (s->top != top || s->app != app || s->cc != cc || s->pc != pc || s->guest != guest || s->cls != cls) continue;
+        s->n += (uint64_t)count; s->b += bytes;
+        pthread_mutex_unlock(&g_site_lk);
+        return;
+    }
+    g_site_lost += (uint64_t)count;
+    pthread_mutex_unlock(&g_site_lk);
+}
+/* The four places that made the most objects since the last call; the table starts again from zero. */
+void tl_jni_alloc_sites(char *out, size_t outn)
+{
+    asite best[4]; int nb = 0; uint64_t lost;
+    pthread_mutex_lock(&g_site_lk);
+    for (int k = 0; k < NSITE; k++) {
+        const asite *s = &g_site[k];
+        if (!s->n) continue;
+        int j = nb;                                   /* insert by count, keeping the four largest */
+        while (j > 0 && best[j - 1].n < s->n) j--;
+        if (j >= 4) continue;
+        for (int m = (nb < 4 ? nb : 3); m > j; m--) best[m] = best[m - 1];
+        best[j] = *s;
+        if (nb < 4) nb++;
+    }
+    memset(g_site, 0, sizeof(g_site));
+    lost = g_site_lost; g_site_lost = 0;
+    pthread_mutex_unlock(&g_site_lk);
+    size_t at = 0; out[0] = 0;
+    for (int j = 0; j < nb && at + 1 < outn; j++) {
+        const asite *s = &best[j];
+        char where[700] = "", g[64] = "";
+        if (s->top) {
+            char a[300], b[300];
+            if (s->app == s->top) tl_dvm_method_label(s->top, true, s->pc, a, sizeof(a));
+            else tl_dvm_method_label(s->top, false, 0, a, sizeof(a));
+            if (s->app && s->app != s->top) snprintf(where, sizeof(where), "%s <- %s", a, tl_dvm_method_label(s->app, true, s->pc, b, sizeof(b)));
+            else snprintf(where, sizeof(where), "%s", a);
+        } else if (s->cc) {
+            Dl_info di;
+            if (dladdr(s->cc, &di) && di.dli_sname) snprintf(where, sizeof(where), "Husk C %s+%#lx", di.dli_sname, (unsigned long)((uintptr_t)s->cc - (uintptr_t)di.dli_saddr));
+            else snprintf(where, sizeof(where), "Husk C %p", s->cc);
+        } else snprintf(where, sizeof(where), "native code");
+        if (s->guest) tl_a32_where(s->guest, g, sizeof(g));
+        int w = snprintf(out + at, outn - at, "%s%llu %s by %s%s%s%s", j ? "; " : "", (unsigned long long)s->n,
+                         s->cls && s->cls->name ? s->cls->name : "?", where, g[0] ? " (game " : "", g, g[0] ? ")" : "");
+        if (w < 0) break;
+        at += (size_t)w < outn - at ? (size_t)w : outn - at - 1;
+    }
+    if (lost && at + 1 < outn) snprintf(out + at, outn - at, "; %llu more not placed", (unsigned long long)lost);
+}
+
 static void alloc_note(tl_jclass *c, uint64_t bytes, int count)
 {
+    site_note(c, bytes, count);
     atomic_fetch_add_explicit(&g_alloc_n, (uint64_t)count, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_alloc_b, bytes, memory_order_relaxed);
     uintptr_t h = ((uintptr_t)c >> 4) * 0x9E3779B1u;
@@ -195,6 +273,7 @@ jobj *tl_jni_class_object(const char *name) { return tl_jni_class(name)->mirror;
 
 jobj *tl_jni_new_object(tl_jclass *cls)
 {
+    t_ccaller = __builtin_return_address(0);
     jobj *o = obj_alloc(TL_K_OBJECT, cls);
     if (tl_dvm && cls && cls->dvm) {
         uint32_t n = tl_dvm->instance_slots(cls);
@@ -205,6 +284,7 @@ jobj *tl_jni_new_object(tl_jclass *cls)
 
 jobj *tl_jni_new_string(const char *utf8)
 {
+    t_ccaller = __builtin_return_address(0);
     jobj *o = obj_alloc(TL_K_STRING, tl_jni_class("java/lang/String"));
     o->str.utf8 = strdup(utf8 ? utf8 : "");
     alloc_note(o->cls, strlen(o->str.utf8) + 1, 0);
@@ -220,6 +300,7 @@ static uint8_t esz_of(char t)
 
 jobj *tl_jni_new_prim_array(char etype, uint32_t len)
 {
+    t_ccaller = __builtin_return_address(0);
     if (etype == 'Z' || etype == 'B' || etype == 'C' || etype == 'S' || etype == 'I' || etype == 'J' || etype == 'F' || etype == 'D') { /* ok */ }
     char cn[4] = { '[', etype, 0 };
     jobj *o = obj_alloc(TL_K_PRIM_ARRAY, tl_jni_class(cn));
@@ -231,6 +312,7 @@ jobj *tl_jni_new_prim_array(char etype, uint32_t len)
 
 jobj *tl_jni_new_obj_array(tl_jclass *elem, uint32_t len)
 {
+    t_ccaller = __builtin_return_address(0);
     char cn[1024];
     snprintf(cn, sizeof(cn), "[L%s;", elem ? elem->name : "java/lang/Object");
     jobj *o = obj_alloc(TL_K_OBJ_ARRAY, tl_jni_class(cn));

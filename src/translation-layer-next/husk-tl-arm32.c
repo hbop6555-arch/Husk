@@ -1906,6 +1906,18 @@ static a32_trail *trail_me(void)
 }
 
 static void do_import_inner(int idx);
+/* The game code that called the import now running on this thread (its return address), for the Java allocation sampler in
+ * husk-tl-jni.c: a String made by NewStringUTF is charged to the line of the game that asked for it. */
+static _Thread_local uint32_t t_imp_lr;
+uint32_t tl_a32_import_caller(void) { return t_imp_lr; }
+/* "lib N +off" for a guest address in a mapped library, or the bare address */
+const char *tl_a32_where(uint32_t va, char *buf, size_t n)
+{
+    int m = mod_of(va);
+    if (m >= 0) snprintf(buf, n, "lib %d +%#x", m, va - Gmods[m].lo);
+    else snprintf(buf, n, "%#x", va);
+    return buf;
+}
 static void do_import(int idx)
 {
     a32_trail *T = trail_me();
@@ -1917,7 +1929,10 @@ static void do_import(int idx)
         T->inside = 1;
         __atomic_store_n(&T->n, T->n + 1, __ATOMIC_RELEASE);
     }
+    uint32_t outer = t_imp_lr;
+    t_imp_lr = CPU.r[R_LR] & ~1u;
     do_import_inner(idx);
+    t_imp_lr = outer;
     if (T) T->inside = 0;
 }
 

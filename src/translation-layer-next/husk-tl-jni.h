@@ -85,6 +85,9 @@ void *tl_jni_env(void);
 
 jobj *tl_jni_new_object(tl_jclass *cls);
 void tl_jni_alloc_report(uint64_t *objs, uint64_t *bytes, char *top, size_t topn);
+/* The four places (Java method and the app line above it, the game's native caller, or Husk's C function) that made the most
+ * objects since the last call; starts again from zero. */
+void tl_jni_alloc_sites(char *out, size_t outn);
 jobj *tl_jni_new_string(const char *utf8);
 const char *tl_jni_string(const jobj *s);                     /* NULL for NULL / not a string */
 jobj *tl_jni_new_prim_array(char etype, uint32_t len);

@@ -188,6 +188,9 @@ static void *heartbeat_thread(void *arg)
             malloc_zone_statistics(NULL, &ms);
             tl_log_line("mem: Java +%llu objects (+%llu KiB) in 3s%s%s; malloc in use %zu MiB",
                         (unsigned long long)jo, (unsigned long long)(jb >> 10), top[0] ? "; most: " : "", top, ms.size_in_use >> 20);
+            char sites[1600];
+            tl_jni_alloc_sites(sites, sizeof(sites));
+            if (sites[0]) tl_log_line("mem: made by: %s", sites);
         }
         { extern volatile struct { uint64_t count, x21, impl, mask; } tl_va_clobber;
           static uint64_t seen;

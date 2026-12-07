@@ -912,6 +912,41 @@ _Thread_local dvm_method *t_frames[8192];
 _Thread_local uint32_t t_pcs[8192];             /* each frame's pc at its last call out: the line a stack trace shows */
 _Thread_local int t_depth;
 
+int dvm_line_of(dvm_method *m, uint32_t pc);
+/* For the allocation sampler (husk-tl-jni.c, no collector: it names what keeps allocating): the method running on this thread,
+ * and the nearest one up the stack whose class is not the platform's (the app's own code, which a String made inside
+ * StringBuilder.toString or Integer.toString is really for), with its source line or dex pc. */
+static bool platform_class(const char *n)
+{
+    static const char *const p[] = { "java/", "javax/", "android/", "androidx/", "dalvik/", "libcore/", "sun/", "jdk/", "kotlin/",
+                                     "kotlinx/", "com/android/", "org/apache/", "org/json/", "org/xml/", "org/w3c/", "org/xmlpull/" };
+    for (unsigned i = 0; i < sizeof(p) / sizeof(*p); i++) if (!strncmp(n, p[i], strlen(p[i]))) return true;
+    return false;
+}
+bool tl_dvm_alloc_site(const void **top, const void **app, uint32_t *app_pc)
+{
+    int d = t_depth < 8192 ? t_depth : 8192;
+    *top = *app = NULL; *app_pc = 0;
+    if (d <= 0) return false;
+    *top = t_frames[d - 1];
+    for (int i = d - 1, k = 0; i >= 0 && k < 32; i--, k++) {
+        dvm_method *m = t_frames[i];
+        if (m && m->cls && m->cls->name && !platform_class(m->cls->name)) { *app = m; *app_pc = t_pcs[i]; break; }
+    }
+    return true;
+}
+/* "pkg/Cls.method" and, with a pc, ":line" (or "@pc" without debug info) */
+const char *tl_dvm_method_label(const void *mp, bool with_pc, uint32_t pc, char *buf, size_t n)
+{
+    dvm_method *m = (dvm_method *)mp;
+    if (!m) { snprintf(buf, n, "?"); return buf; }
+    int line = with_pc ? dvm_line_of(m, pc) : -1;
+    if (!with_pc) snprintf(buf, n, "%s.%s", m->cls ? m->cls->name : "?", m->name ? m->name : "?");
+    else if (line >= 0) snprintf(buf, n, "%s.%s:%d", m->cls ? m->cls->name : "?", m->name ? m->name : "?", line);
+    else snprintf(buf, n, "%s.%s@%u", m->cls ? m->cls->name : "?", m->name ? m->name : "?", pc);
+    return buf;
+}
+
 /* The source line of a pc in a method, from its debug info; -1 without one. */
 int dvm_line_of(dvm_method *m, uint32_t pc)
 {
