@@ -13,6 +13,8 @@
 #include "husk-tl-dvm.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -1236,6 +1238,42 @@ static void stub_lib(const char *name, uint64_t size, void *dir)
     if (stat(p, &st) != 0) { int fd = open(p, O_CREAT | O_WRONLY, 0755); if (fd >= 0) close(fd); }
 }
 
+/* Expansion files (Android/obb/<package>/<name>.obb): Husk keeps the ones that came with the app beside its APKs, in obb/, and its
+ * native path mapping finds them there (husk-tl-bionic-io.c). Java code looks for itself: getExternalStorageDirectory() +
+ * /Android/obb/<package>, then listFiles(), exists(), length(). Google's downloader library in Batman: Arkham Origins found
+ * nothing there, wanted to download the 850 MB again and stopped ("out of space"), and Arkham City Lockdown's Java side said its
+ * OBB was missing while its engine opened it. So each is linked into the app's own Android/obb/<package> before the app starts:
+ * a hard link (the same volume: no copy, and no path that a reinstall moves), else a symbolic one. A link whose target is gone
+ * (a symbolic one from before the container moved) is made again; a real file there is left alone. */
+static void link_obbs(const char *apk, const char *ext, const char *pkg)
+{
+    const char *slash = apk ? strrchr(apk, '/') : NULL;
+    if (!slash || !pkg[0]) return;
+    char from[1100], to[1100];
+    snprintf(from, sizeof(from), "%.*s/obb", (int)(slash - apk), apk);
+    DIR *d = opendir(from);
+    if (!d) return;
+    snprintf(to, sizeof(to), "%s/Android", ext); mkdir(to, 0755);
+    snprintf(to, sizeof(to), "%s/Android/obb", ext); mkdir(to, 0755);
+    snprintf(to, sizeof(to), "%s/Android/obb/%s", ext, pkg); mkdir(to, 0755);
+    int linked = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (l < 5 || strcmp(e->d_name + l - 4, ".obb")) continue;
+        char src[1400], dst[1400];
+        struct stat st;
+        snprintf(src, sizeof(src), "%s/%s", from, e->d_name);
+        snprintf(dst, sizeof(dst), "%s/%s", to, e->d_name);
+        if (stat(dst, &st) == 0) continue;
+        if (lstat(dst, &st) == 0) { if (!S_ISLNK(st.st_mode)) continue; unlink(dst); }
+        if (link(src, dst) == 0 || symlink(src, dst) == 0) linked++;
+        else tl_log_line("javaapp: could not put the expansion file %s in Android/obb/%s (%s)", e->d_name, pkg, strerror(errno));
+    }
+    closedir(d);
+    if (linked) tl_log_line("javaapp: %d expansion file(s) linked into Android/obb/%s, where the app's Java code looks", linked, pkg);
+}
+
 bool tl_javaapp_start(const tl_javaapp_config *cfg)
 {
     atomic_store(&A.ended, false);
@@ -1277,6 +1315,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     if (cfg->package_name && cfg->package_name[0]) snprintf(A.pkg, sizeof(A.pkg), "%s", cfg->package_name);
     husk_aosp_set_session(A.pkg, cfg->width, cfg->height);
     tl_log_line("javaapp: %s, launcher %s, application %s", A.pkg, A.activity, A.application[0] ? A.application : "(none)");
+    link_obbs(cfg->apk_path, A.ext, A.pkg);
     tl_nwindow_configure(cfg->width, cfg->height, cfg->metal_layer);
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     { void tl_set_data_dir(const char *dir); tl_set_data_dir(A.data); }

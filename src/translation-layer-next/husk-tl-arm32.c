@@ -1963,10 +1963,12 @@ static bool fz_read(uint64_t at, void *out, size_t n)
     vm_size_t got = 0;
     return vm_read_overwrite(mach_task_self(), (vm_address_t)at, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
 }
-static void fz_dump(int round, unsigned long frames)
+static void fz_dump(int round, unsigned long frames, bool heartbeat)
 {
-    tw("\n*** FREEZE"); if (round) tw(" (still)"); tw(": no new frame for "); tw_dec(round ? 30 : 10);
-    tw(" s at frame "); tw_dec((int)frames); tw(". Every thread, written without taking any lock:\n");
+    tw("\n*** FREEZE"); if (round) tw(" (still)");
+    if (heartbeat) { tw(": Husk's heartbeat has not run for "); tw_dec(round ? 42 : 12); tw(" s (the game is at frame "); tw_dec((int)frames); tw(")"); }
+    else { tw(": no new frame for "); tw_dec(round ? 30 : 10); tw(" s at frame "); tw_dec((int)frames); }
+    tw(". Every thread, written without taking any lock:\n");
     thread_act_array_t th = NULL; mach_msg_type_number_t nth = 0;
     if (task_threads(mach_task_self(), &th, &nth) != KERN_SUCCESS) { tw("*** task_threads failed\n"); return; }
     thread_t me = mach_thread_self();
@@ -2001,20 +2003,32 @@ static void fz_dump(int round, unsigned long frames)
     trail_body();
     tw("*** end of freeze report\n");
 }
+/* Two ways a freeze shows: the game draws no new frame, or the game goes on drawing while the rest stops. Football Heroes
+ * Online on the phone: the picture and taps stuck, no heartbeat line after the last one, and no "*** FREEZE" either, as the
+ * game's own thread was still swapping (its Java side, the views and the heartbeat waited on something). So the heartbeat's
+ * rounds are watched too: none for 12 s (it runs every 3 s at most) is reported the same way, unless a no-frame report has
+ * already been written for this freeze. */
+unsigned long husk_heartbeat_rounds(void);   /* husk-tl-unity-app.c */
 static void *freeze_watch(void *arg)
 {
     (void)arg;
     pthread_setname_np("husk-freeze-watch");
-    unsigned long last = ~0ul;
-    int still = 0, said = 0;
+    unsigned long last = ~0ul, hb_last = 0;
+    int still = 0, said = 0, hb_still = 0, hb_said = 0;
     for (;;) {
         sleep(1);
         unsigned long gs = atomic_load(&Gguest_swaps);
         unsigned long f = gs ? gs : husk_unity_frames();
-        if (f != last) { last = f; still = said = 0; fz_images_refresh(); continue; }
+        unsigned long hb = husk_heartbeat_rounds();
+        if (hb != hb_last) { hb_last = hb; hb_still = hb_said = 0; }
+        else if (hb && f >= 30) {
+            ++hb_still;
+            if (said == 0 && ((hb_still == 12 && hb_said == 0) || (hb_still == 42 && hb_said == 1))) fz_dump(hb_said++, f, true);
+        }
+        if (f != last) { last = f; still = said = 0; if (!hb_still) fz_images_refresh(); continue; }
         if (f < 30) continue;                    /* still loading */
         ++still;
-        if ((still == 10 && said == 0) || (still == 30 && said == 1)) fz_dump(said++, f);
+        if ((still == 10 && said == 0) || (still == 30 && said == 1)) fz_dump(said++, f, false);
     }
     return NULL;
 }

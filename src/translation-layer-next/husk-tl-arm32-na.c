@@ -410,10 +410,43 @@ static void after_view_clinit(jobj *self, const jvalue *a)
     if (filled) tl_log_line("javaapp: %d of View's state sets were null in the framework: filled in", filled);
 }
 
+/* After EGL10's <clinit>: the 3.4 framework leaves EGL_NO_CONTEXT, EGL_NO_DISPLAY and EGL_NO_SURFACE null. On Android they are
+ * objects (EGLContextImpl(0) and the like; only EGL_DEFAULT_DISPLAY is null), and games compare with them through equals():
+ * Batman: Arkham City Lockdown's vResume calls eglGetCurrentContext().equals(EGL10.EGL_NO_CONTEXT), and HuskEGL answers with that
+ * same constant when no context is current, so the call itself threw NullPointerException. Here each is an object of the
+ * abstract class itself. HuskEGL tells its own contexts and surfaces by instanceof HuskEGL$Context / $Surface, and the framework's
+ * EGL14 and GLSurfaceView compare with these constants by identity and test null on its own, so they still mean "none". */
+static void after_egl10_clinit(jobj *self, const jvalue *args)
+{
+    (void)self; (void)args;
+    static const char *const EGL10 = "javax/microedition/khronos/egl/EGL10";
+    static const char *const k[3][2] = {
+        { "EGL_NO_CONTEXT", "javax/microedition/khronos/egl/EGLContext" },
+        { "EGL_NO_DISPLAY", "javax/microedition/khronos/egl/EGLDisplay" },
+        { "EGL_NO_SURFACE", "javax/microedition/khronos/egl/EGLSurface" },
+    };
+    int made = 0;
+    for (int i = 0; i < 3; i++) {
+        char sig[96];
+        snprintf(sig, sizeof(sig), "L%s;", k[i][1]);
+        jvalue cur = tl_jni_get_static(EGL10, k[i][0], sig);
+        if (tl_jni_pending()) { tl_jni_clear(); continue; }
+        if (cur.l) continue;
+        jobj *o = tl_jni_new_object(tl_jni_class(k[i][1]));
+        if (!o) continue;
+        jvalue v; memset(&v, 0, sizeof(v)); v.l = o;
+        tl_jni_set_static(EGL10, k[i][0], sig, v);
+        if (tl_jni_pending()) { tl_jni_clear(); continue; }
+        made++;
+    }
+    if (made) tl_log_line("javaapp: %d of EGL10's EGL_NO_* constants were null in the framework: made objects, as on Android", made);
+}
+
 /* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/view/View") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_view_clinit;
+    if (!strcmp(cls, "javax/microedition/khronos/egl/EGL10") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_egl10_clinit;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;

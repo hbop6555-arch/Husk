@@ -10,7 +10,8 @@
  *
  * Dynarmic's Run() is not reentrant, and an import can call back into guest code (a JNI call
  * into Java that calls a native method, pthread_once, a sort comparator), so each host thread
- * keeps one Jit per call depth. Each Jit has its own code cache taken from the JIT region.
+ * keeps one Jit per call depth. Each Jit has its own code cache taken from the JIT region, which is never given back, so
+ * a thread's Jits outlive it and serve the next thread (see Pool).
  */
 #include <array>
 #include <atomic>
@@ -107,8 +108,11 @@ std::atomic<unsigned> g_gen{0};
 std::mutex g_ids_lk;
 std::vector<std::size_t> g_free_ids;
 
+class HuskCoproc;
+
 struct Env final : A32::UserCallbacks {
     std::unique_ptr<A32::Jit> jit;
+    std::shared_ptr<HuskCoproc> cp;     /* its thread ID registers, cleared for each thread that takes it */
     a32dyn_cpu *cpu = nullptr;
     std::size_t id = 0;
     unsigned gen = 0;
@@ -236,6 +240,7 @@ class HuskCoproc final : public A32::Coprocessor {
     static Callback none() { return Callback{nothing, std::nullopt}; }
 
 public:
+    void new_thread() { tpidrurw = 0; }      /* a reused Jit's next thread starts with its own, as a new one did */
     std::optional<Callback> CompileInternalOperation(bool, unsigned, R, R, R, unsigned) override { return none(); }
     CallbackOrAccessOneWord CompileSendOneWord(bool two, unsigned opc1, R CRn, R CRm, unsigned opc2) override
     {
@@ -259,12 +264,40 @@ public:
     std::optional<Callback> CompileStoreWords(bool, bool, R, std::optional<std::uint8_t>) override { return none(); }
 };
 
-thread_local std::vector<std::unique_ptr<Env>> t_pool;
+/* A thread's Jits outlive it. Each holds 24 MiB of the JIT region, which tl_xmem_alloc only ever hands out, so a game that
+ * starts and ends threads all the time used the region up: Football Heroes Online made 14 Jits in its first minute (336 MiB,
+ * where the region can be as small as 352 MiB, and Android's own libraries are in it too). The next Jit then could not be made
+ * and every guest thread stopped. A thread's Jits wait here for the next thread instead (never freed: a thread may end
+ * while the process does). */
+std::mutex g_idle_lk;
+std::vector<std::unique_ptr<Env>> *g_idle = new std::vector<std::unique_ptr<Env>>;
+
+struct Pool {
+    std::vector<std::unique_ptr<Env>> v;
+    ~Pool()
+    {
+        std::lock_guard<std::mutex> g(g_idle_lk);
+        for (auto &e : v) if (e) g_idle->push_back(std::move(e));
+    }
+};
+thread_local Pool t_pool;
 thread_local std::size_t t_depth;
 
 Env *env_for_depth(std::size_t depth)
 {
-    while (t_pool.size() <= depth) {
+    while (t_pool.v.size() <= depth) {
+        std::unique_ptr<Env> old;
+        {
+            std::lock_guard<std::mutex> g(g_idle_lk);
+            if (!g_idle->empty()) { old = std::move(g_idle->back()); g_idle->pop_back(); }
+        }
+        if (old) {                  /* a Jit an ended thread left: its code still fits (a new game clears it in a32dyn_run) */
+            old->cp->new_thread();
+            old->jit->ClearExclusiveState();
+            tl_log_line("a32dyn: Jit %zu reused (thread depth %zu)", old->id, t_pool.v.size());
+            t_pool.v.push_back(std::move(old));
+            continue;
+        }
         std::size_t id = kMaxJits;
         {
             std::lock_guard<std::mutex> g(g_ids_lk);
@@ -292,6 +325,7 @@ Env *env_for_depth(std::size_t depth)
             auto cp = std::make_shared<HuskCoproc>();
             conf.coprocessors[14] = cp;
             conf.coprocessors[15] = cp;
+            e->cp = cp;
         }
         try {
             e->jit = std::make_unique<A32::Jit>(conf);
@@ -300,10 +334,10 @@ Env *env_for_depth(std::size_t depth)
             g_broken = true;
             return nullptr;
         }
-        tl_log_line("a32dyn: Jit %zu ready (thread depth %zu)", id, t_pool.size());
-        t_pool.push_back(std::move(e));
+        tl_log_line("a32dyn: Jit %zu ready (thread depth %zu)", id, t_pool.v.size());
+        t_pool.v.push_back(std::move(e));
     }
-    return t_pool[depth].get();
+    return t_pool.v[depth].get();
 }
 
 }  // namespace

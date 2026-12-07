@@ -2306,28 +2306,229 @@ NAT(Message_peekData)
     return !tl_jni_pending();
 }
 
-/* VideoView.start(): Husk plays no video. The 3.4 framework's VideoView records the source, says so in the log and posts
- * onError, and its start() does nothing, so a game that shows an intro video and waits for it to end waited forever:
- * Flick Tennis' Rolocule logo moves on in onCompletion, and the screen stayed black with the music playing. Android ends
- * a video it cannot play with onError and then onCompletion; here start() tells the completion listener the video is over.
- * Never from inside that listener's own onCompletion (a game that loops its video by calling start() there would recurse). */
+/* VideoView: Husk plays no video. The 3.4 framework's VideoView records the source, says so in the log, posts onError from
+ * setVideoURI (its own runnable, VideoView$$ExternalSyntheticLambda0), and its start() and stopPlayback() do nothing, so a game
+ * that shows an intro video and waits for it to end waited forever (Flick Tennis' Rolocule logo: black screen, music playing).
+ *
+ * Here a started video "plays" for VIDEO_MS and then ends: start() posts a runnable of that same framework class for the view,
+ * with that delay, and remembers it; when one of those runs, the completion listener the view has then is told the video is
+ * over. Not at once from start(), as v24 did: Flick Tennis clears its VideoView field in onCompletion and starts the view
+ * again from a runnable it posted for 500 ms, which then met null (NullPointerException, RoloculeLogoController.java:34).
+ * On Android the end always comes later, from the main loop. One end per playing: more start()s while it plays do nothing;
+ * stopPlayback() cancels it; a start() from inside onCompletion (a game looping its video) is ignored. A runnable of that
+ * class that is not one of ours is the framework's onError post and does what the framework's does. */
+#define VIDEO_MS 1500
+typedef struct { jobj *run, *view; bool cancelled; } video_play;
+static video_play g_video[8];          /* in this file's data: the collector sees both objects while they wait */
+static pthread_mutex_t g_video_lk = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int t_video_completing;
+
 NAT(VideoView_start)
 {
     (void)a; (void)ret;
     if (!self) return npe("VideoView");
     if (t_video_completing) return true;
-    jvalue l = tl_jni_get_field(self, "mOnCompletion", "Landroid/media/MediaPlayer$OnCompletionListener;");
+    pthread_mutex_lock(&g_video_lk);
+    int fr = -1;
+    for (int i = 0; i < 8; i++) {
+        if (g_video[i].view == self && !g_video[i].cancelled) { pthread_mutex_unlock(&g_video_lk); return true; }   /* playing */
+        if (!g_video[i].run && fr < 0) fr = i;
+    }
+    pthread_mutex_unlock(&g_video_lk);
+    if (fr < 0) return true;           /* eight videos waiting to end at once: this one never does */
+    tl_jclass *jc = dvm_class_named("android/widget/VideoView$$ExternalSyntheticLambda0");
+    dvm_class *c = dvm_class_of(jc);
+    dvm_method *init = c ? dvm_find_method(c, "<init>", "(Landroid/widget/VideoView;)V", false) : NULL;
+    if (!init || !dvm_ensure_init(c)) { tl_jni_clear(); return true; }
+    jobj *r = dvm_new_object(jc); dvm_slots(r);
+    jvalue p = L(self), rv;
+    if (!dvm_call(init, r, &p, &rv)) { tl_jni_clear(); return true; }
+    pthread_mutex_lock(&g_video_lk);
+    if (g_video[fr].run) { pthread_mutex_unlock(&g_video_lk); return true; }
+    g_video[fr].run = r; g_video[fr].view = self; g_video[fr].cancelled = false;
+    pthread_mutex_unlock(&g_video_lk);
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: VideoView.start(): no video playback, so the video ends after %d ms (onCompletion)", VIDEO_MS);
+    jvalue pa[2]; pa[0] = L(r); pa[1].j = VIDEO_MS;
+    tl_jni_call(self, "postDelayed", "(Ljava/lang/Runnable;J)Z", pa);
+    if (tl_jni_pending()) {            /* not posted: forget it */
+        tl_jni_clear();
+        pthread_mutex_lock(&g_video_lk);
+        if (g_video[fr].run == r) memset(&g_video[fr], 0, sizeof(g_video[fr]));
+        pthread_mutex_unlock(&g_video_lk);
+    }
+    return true;
+}
+
+/* VideoView$$ExternalSyntheticLambda0.run(): ours ends the video; any other is the framework's onError post */
+NAT(VideoView_lambda_run)
+{
+    (void)a; (void)ret;
+    if (!self) return npe("Runnable");
+    jobj *view = NULL;
+    bool ours = false, cancelled = false;
+    pthread_mutex_lock(&g_video_lk);
+    for (int i = 0; i < 8; i++)
+        if (g_video[i].run == self) { ours = true; view = g_video[i].view; cancelled = g_video[i].cancelled; memset(&g_video[i], 0, sizeof(g_video[i])); break; }
+    pthread_mutex_unlock(&g_video_lk);
+    if (!ours) {
+        jvalue v = tl_jni_get_field(self, "f$0", "Landroid/widget/VideoView;");
+        if (tl_jni_pending() || !v.l) return !tl_jni_pending();
+        tl_jni_call((jobj *)v.l, "lambda$setVideoURI$0$android-widget-VideoView", "()V", NULL);
+        return !tl_jni_pending();
+    }
+    if (cancelled || !view) return true;
+    jvalue l = tl_jni_get_field(view, "mOnCompletion", "Landroid/media/MediaPlayer$OnCompletionListener;");
     if (tl_jni_pending()) { tl_jni_clear(); return true; }
     if (!l.l) return true;
-    static atomic_int said;
-    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: VideoView.start(): no video playback, so the video ends at once (onCompletion)");
     jvalue arg; arg.j = 0; arg.l = NULL;
     t_video_completing = 1;
     tl_jni_call((jobj *)l.l, "onCompletion", "(Landroid/media/MediaPlayer;)V", &arg);
     t_video_completing = 0;
     return !tl_jni_pending();
 }
+
+/* VideoView.stopPlayback(): a video stopped before its end never ends */
+NAT(VideoView_stopPlayback)
+{
+    (void)a; (void)ret;
+    if (!self) return npe("VideoView");
+    pthread_mutex_lock(&g_video_lk);
+    for (int i = 0; i < 8; i++) if (g_video[i].view == self) g_video[i].cancelled = true;
+    pthread_mutex_unlock(&g_video_lk);
+    return true;
+}
+
+/* Display: the 3.4 framework's answers the whole screen (husk.Native's size) for getMetrics, getSize, getWidth and the like. An
+ * application window there does not get the whole screen: husk/ViewRoot insets it by the display cutout's sides (the Dynamic
+ * Island in landscape: 124 pixels at each end of a 1748x804 screen) and by the system bars it has not hidden. Android answers
+ * the app's own area, which is what a game sizes its GL world from: Cartoon Wars: Blade passes getMetrics() to nativeInit and
+ * laid out its menus for 1748 pixels in a 1500-pixel view, so their right side and its back buttons were off the screen.
+ * Here these report the screen less the insets ViewRoot gave the app's window (mWindowInsets; before its first layout, the
+ * cutout's sides), as Android does; getRealSize and getRealMetrics still report the whole screen. */
+static int jint_field(jobj *o, const char *name)
+{
+    jvalue v = tl_jni_get_field(o, name, "I");
+    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
+    return v.i;
+}
+
+static int jint_call(jobj *o, const char *name)
+{
+    jvalue v = tl_jni_call(o, name, "()I", NULL);
+    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
+    return v.i;
+}
+
+static void app_insets(int *l, int *t, int *r, int *b)
+{
+    *l = *t = *r = *b = 0;
+    jvalue roots = tl_jni_get_static("husk/ViewRoot", "sRoots", "Ljava/util/ArrayList;");
+    if (tl_jni_pending()) { tl_jni_clear(); roots.l = NULL; }
+    int n = roots.l ? jint_call((jobj *)roots.l, "size") : 0;
+    for (int i = 0; i < n; i++) {
+        jvalue ix; ix.j = 0; ix.i = i;
+        jvalue v = tl_jni_call((jobj *)roots.l, "get", "(I)Ljava/lang/Object;", &ix);
+        if (tl_jni_pending()) { tl_jni_clear(); break; }
+        if (!v.l) continue;
+        jvalue lp = tl_jni_get_field((jobj *)v.l, "mLp", "Landroid/view/WindowManager$LayoutParams;");
+        if (tl_jni_pending()) { tl_jni_clear(); continue; }
+        if (!lp.l) continue;
+        int type = jint_field((jobj *)lp.l, "type");
+        if (type != 1 && type != 2) continue;              /* an application window, as computeInsets tells them */
+        jvalue wi = tl_jni_get_field((jobj *)v.l, "mWindowInsets", "Landroid/view/WindowInsets;");
+        if (tl_jni_pending()) { tl_jni_clear(); wi.l = NULL; }
+        if (!wi.l) break;                                  /* not laid out yet */
+        jvalue sys = tl_jni_get_field((jobj *)wi.l, "mSystem", "Landroid/graphics/Insets;");
+        if (tl_jni_pending()) { tl_jni_clear(); sys.l = NULL; }
+        if (!sys.l) break;
+        *l = jint_field((jobj *)sys.l, "left"); *t = jint_field((jobj *)sys.l, "top");
+        *r = jint_field((jobj *)sys.l, "right"); *b = jint_field((jobj *)sys.l, "bottom");
+        return;
+    }
+    jvalue c;
+    if (!tl_dvm_call_static("husk/ViewRoot", "cutout", "()Landroid/view/DisplayCutout;", NULL, &c)) { tl_jni_clear(); return; }
+    if (!c.l) return;
+    *l = jint_call((jobj *)c.l, "getSafeInsetLeft"); *t = jint_call((jobj *)c.l, "getSafeInsetTop");
+    *r = jint_call((jobj *)c.l, "getSafeInsetRight");
+}
+
+static void screen_size(int *w, int *h)
+{
+    jvalue r;
+    *w = tl_dvm_call_static("husk/Native", "screenWidth", "()I", NULL, &r) ? r.i : 0;
+    if (tl_jni_pending()) tl_jni_clear();
+    *h = tl_dvm_call_static("husk/Native", "screenHeight", "()I", NULL, &r) ? r.i : 0;
+    if (tl_jni_pending()) tl_jni_clear();
+}
+
+static void app_size(int *w, int *h)
+{
+    int l, t, r, b;
+    screen_size(w, h);
+    app_insets(&l, &t, &r, &b);
+    if (*w - l - r > 0) *w -= l + r;
+    if (*h - t - b > 0) *h -= t + b;
+    static atomic_int said;
+    if ((l || t || r || b) && !atomic_exchange(&said, 1))
+        tl_log_line("javaapp: the display's size is the app's area, %dx%d (the screen less its window's insets %d,%d,%d,%d), as on Android", *w, *h, l, t, r, b);
+}
+
+static void set_int_field(jobj *o, const char *name, int v)
+{
+    jvalue x; x.j = 0; x.i = v;
+    tl_jni_set_field(o, name, "I", x);
+    if (tl_jni_pending()) tl_jni_clear();
+}
+
+NAT(Display_getMetrics)
+{
+    (void)self; (void)ret;
+    jobj *dm = (jobj *)a[0].l;
+    if (!dm) return npe("DisplayMetrics");
+    tl_jni_call(dm, "setToDefaults", "()V", NULL);
+    if (tl_jni_pending()) return false;
+    int w, h;
+    app_size(&w, &h);
+    if (w > 0 && h > 0) { set_int_field(dm, "widthPixels", w); set_int_field(dm, "heightPixels", h); }
+    return true;
+}
+
+NAT(Display_getSize)
+{
+    (void)self; (void)ret;
+    jobj *p = (jobj *)a[0].l;
+    if (!p) return npe("Point");
+    int w, h;
+    app_size(&w, &h);
+    set_int_field(p, "x", w); set_int_field(p, "y", h);
+    return true;
+}
+
+NAT(Display_getRealSize)
+{
+    (void)self; (void)ret;
+    jobj *p = (jobj *)a[0].l;
+    if (!p) return npe("Point");
+    int w, h;
+    screen_size(&w, &h);
+    set_int_field(p, "x", w); set_int_field(p, "y", h);
+    return true;
+}
+
+NAT(Display_getRectSize)
+{
+    (void)self; (void)ret;
+    jobj *rc = (jobj *)a[0].l;
+    if (!rc) return npe("Rect");
+    int w, h;
+    app_size(&w, &h);
+    set_int_field(rc, "left", 0); set_int_field(rc, "top", 0); set_int_field(rc, "right", w); set_int_field(rc, "bottom", h);
+    return true;
+}
+
+NAT(Display_getWidth) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = w; return true; }
+NAT(Display_getHeight) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = h; return true; }
 
 /* StateSet.stateSetMatches(spec, state), with a null spec matching nothing instead of throwing: any state-set constant the
  * framework left null (see after_view_clinit in husk-tl-arm32-na.c) that a drawable was built with before it was filled in
@@ -2553,7 +2754,17 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
     }
     if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
     if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "start") && !strcmp(sig, "()V")) return VideoView_start;
+    if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "stopPlayback") && !strcmp(sig, "()V")) return VideoView_stopPlayback;
+    if (!strcmp(cls, "android/widget/VideoView$$ExternalSyntheticLambda0") && !strcmp(name, "run") && !strcmp(sig, "()V")) return VideoView_lambda_run;
     if (!strcmp(cls, "android/util/StateSet") && !strcmp(name, "stateSetMatches") && !strcmp(sig, "([I[I)Z")) return StateSet_matches;
+    if (!strcmp(cls, "android/view/Display")) {
+        if (!strcmp(name, "getMetrics") && !strcmp(sig, "(Landroid/util/DisplayMetrics;)V")) return Display_getMetrics;
+        if (!strcmp(name, "getSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getSize;
+        if (!strcmp(name, "getRealSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getRealSize;
+        if (!strcmp(name, "getRectSize") && !strcmp(sig, "(Landroid/graphics/Rect;)V")) return Display_getRectSize;
+        if (!strcmp(name, "getWidth") && !strcmp(sig, "()I")) return Display_getWidth;
+        if (!strcmp(name, "getHeight") && !strcmp(sig, "()I")) return Display_getHeight;
+    }
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;

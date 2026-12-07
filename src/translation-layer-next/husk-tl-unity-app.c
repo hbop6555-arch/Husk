@@ -196,7 +196,11 @@ static void mem_pressure(void *ctx)
 }
 #endif
 /* Says every few seconds that the engine is alive, and how much memory the phone says is left: a silent death
- * leaves nothing else to tell a frozen game from a killed one, or a jetsam kill from a crash. */
+ * leaves nothing else to tell a frozen game from a killed one, or a jetsam kill from a crash. Each round is counted before
+ * it does anything that can wait (its log lines take locks): the 32-bit layer's freeze watcher, which takes none, reports
+ * when the count stops (husk-tl-arm32.c). */
+static atomic_ulong g_hb_rounds;
+unsigned long husk_heartbeat_rounds(void) { return atomic_load(&g_hb_rounds); }
 static void *heartbeat_thread(void *arg)
 {
     (void)arg;
@@ -216,6 +220,7 @@ static void *heartbeat_thread(void *arg)
     unsigned long last = 0;
     for (int tick = 0;; tick++) {
         if (tick < 40) usleep(500000); else sleep(3);          /* twice a second for the first twenty seconds */
+        atomic_fetch_add(&g_hb_rounds, 1);
         unsigned long f = engine_frames();
 #if TARGET_OS_IPHONE
         size_t guest_va = 0, va = tl_mm_address_space_used(&guest_va);
