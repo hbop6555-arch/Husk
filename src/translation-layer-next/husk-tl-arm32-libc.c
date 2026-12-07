@@ -2116,6 +2116,57 @@ void a32x_note(int what, uint64_t bytes)
 typedef struct { const char *name, *sig; void *fn; bool missing; } glent;
 static _Thread_local uint32_t t_array_buf, t_elem_buf;
 
+/* glMapBufferOES hands the game a guest block standing for the buffer (the driver's mapping is host memory the guest cannot
+ * address) and glUnmapBufferOES uploads it. GL keeps a buffer's contents across a map, and games count on it: Score! maps its
+ * vertex and index buffers again and again and appends after what it wrote last time. A fresh block each map turned everything
+ * before the append point into garbage (the big stray triangles). So each mapped buffer keeps its block, a shadow of what the
+ * buffer holds: the game's glBufferData and glBufferSubData on it update the shadow, and a buffer the shadow does not know yet
+ * is read back from the driver once. */
+typedef struct { uint32_t name, va, size; bool valid, mapped; } glshadow;
+#define NSHADOW 1024
+static glshadow g_shadow[NSHADOW];
+static pthread_mutex_t g_shadow_lk = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t bound_buf(uint32_t target) { return target == 0x8892 ? t_array_buf : target == 0x8893 ? t_elem_buf : 0; }
+static glshadow *shadow_of(uint32_t name, bool make)          /* under g_shadow_lk */
+{
+    glshadow *fr = NULL;
+    for (int i = 0; i < NSHADOW; i++) {
+        if (g_shadow[i].name == name) return &g_shadow[i];
+        if (!g_shadow[i].name && !fr) fr = &g_shadow[i];
+    }
+    if (make && fr) { memset(fr, 0, sizeof(*fr)); fr->name = name; return fr; }
+    return NULL;
+}
+void a32x_free(uint32_t p);
+uint32_t a32x_malloc(uint32_t n);
+static void shadow_drop(glshadow *s) { if (s->va) a32x_free(s->va); memset(s, 0, sizeof(*s)); }
+/* the game's own glBufferData, glBufferSubData and glDeleteBuffers, before the driver gets them */
+static void shadow_note(const char *name, a32dyn_cpu *c)
+{
+    pthread_mutex_lock(&g_shadow_lk);
+    if (name[2] == 'D') {                                        /* glDeleteBuffers(n, names) */
+        uint32_t n = c->r[0] > 4096 ? 4096 : c->r[0];
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t b = ld32(c->r[1] + 4 * i);
+            glshadow *s = b ? shadow_of(b, false) : NULL;
+            if (s) shadow_drop(s);
+        }
+    } else {
+        uint32_t b = bound_buf(c->r[0]);
+        glshadow *s = b ? shadow_of(b, false) : NULL;
+        if (s && s->valid) {
+            if (name[8] == 'D') {                                /* glBufferData(target, size, data, usage) */
+                if (c->r[2] && c->r[1] == s->size) memcpy(H(s->va), H(c->r[2]), s->size);
+                else s->valid = false;                           /* new size, or contents left undefined */
+            } else {                                             /* glBufferSubData(target, offset, size, data) */
+                if (c->r[3] && c->r[1] <= s->size && c->r[2] <= s->size - c->r[1]) memcpy(H(s->va) + c->r[1], H(c->r[3]), c->r[2]);
+                else s->valid = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_shadow_lk);
+}
+
 typedef uint64_t (*glcall_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                               float, float, float, float, float, float, float, float);
 
@@ -2130,7 +2181,9 @@ static void gl_call(a32dyn_cpu *c, void *data)
     if (e->name[2] == 'T' && !strcmp(e->name, "glTexImage2D")) a32x_note(A32X_TEXUPLOAD, (uint64_t)ARG(c, 3) * ARG(c, 4) * 4);
     else if (e->name[2] == 'G' && !strcmp(e->name, "glGenTextures")) a32x_note(A32X_TEXGEN, c->r[0]);
     else if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteTextures")) a32x_note(A32X_TEXDEL, c->r[0]);
-    else if (e->name[2] == 'B' && !strcmp(e->name, "glBufferData")) a32x_note(A32X_BUFDATA, c->r[1]);
+    else if (e->name[2] == 'B' && !strcmp(e->name, "glBufferData")) { a32x_note(A32X_BUFDATA, c->r[1]); shadow_note(e->name, c); }
+    else if (e->name[2] == 'B' && !strcmp(e->name, "glBufferSubData")) shadow_note(e->name, c);
+    else if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteBuffers")) shadow_note(e->name, c);
     uint64_t I[10] = { 0 };
     float Fv[8] = { 0 };
     int ni = 0, nf = 0, k = 0;
@@ -2587,23 +2640,53 @@ WC(iswalpha) WC(iswcntrl) WC(iswdigit) WC(iswprint) WC(iswpunct) WC(iswspace) WC
 WC(towlower) WC(towupper)
 #undef WC
 
-/* glMapBufferOES / glUnmapBufferOES: the driver's mapping is host memory the guest cannot address, so the game writes into
- * a guest block, which glUnmapBufferOES hands to glBufferSubData. Write access only, as GLES 1/2 offer. */
-static struct { uint32_t target, va, size; } g_maps[8];
-static pthread_mutex_t g_maps_lk = PTHREAD_MUTEX_INITIALIZER;
+/* glMapBufferOES / glUnmapBufferOES: the bound buffer's shadow (see glshadow above), kept from one map to the next. Write
+ * access only, as GLES 1/2 offer; the whole block is uploaded at unmap. */
 static void x_glMapBufferOES(a32dyn_cpu *c, void *d)
 {
     static void (*getp)(uint32_t, uint32_t, int32_t *);
-    if (!getp) getp = (void (*)(uint32_t, uint32_t, int32_t *))tl_egl_resolve("glGetBufferParameteriv");
+    static void *(*maprange)(uint32_t, intptr_t, intptr_t, uint32_t);
+    static uint8_t (*unmap)(uint32_t);
+    static bool looked;
+    if (!looked) {
+        looked = true;
+        getp = (void (*)(uint32_t, uint32_t, int32_t *))tl_egl_resolve("glGetBufferParameteriv");
+        /* read back: EXT_map_buffer_range works in the GLES 2 contexts these games make; the core call needs GLES 3 */
+        if ((maprange = (void *(*)(uint32_t, intptr_t, intptr_t, uint32_t))tl_egl_resolve("glMapBufferRangeEXT")))
+            unmap = (uint8_t (*)(uint32_t))tl_egl_resolve("glUnmapBufferOES");
+        if (!maprange || !unmap) {
+            maprange = (void *(*)(uint32_t, intptr_t, intptr_t, uint32_t))tl_egl_resolve("glMapBufferRange");
+            unmap = (uint8_t (*)(uint32_t))tl_egl_resolve("glUnmapBuffer");
+        }
+    }
+    uint32_t target = c->r[0], name = bound_buf(target), p = 0;
     int32_t size = 0;
-    if (getp) getp(c->r[0], 0x8764, &size);   /* GL_BUFFER_SIZE */
-    uint32_t p = size > 0 ? a32x_malloc((uint32_t)size) : 0;
-    if (p) {
-        pthread_mutex_lock(&g_maps_lk);
-        int i; for (i = 0; i < 8 && g_maps[i].va; i++) {}
-        if (i < 8) { g_maps[i].target = c->r[0]; g_maps[i].va = p; g_maps[i].size = (uint32_t)size; }
-        pthread_mutex_unlock(&g_maps_lk);
-        if (i >= 8) { a32x_free(p); p = 0; }
+    if (getp) getp(target, 0x8764, &size);   /* GL_BUFFER_SIZE */
+    if (name && size > 0) {
+        pthread_mutex_lock(&g_shadow_lk);
+        glshadow *s = shadow_of(name, true);
+        if (s && s->size != (uint32_t)size) {
+            if (s->va) a32x_free(s->va);
+            s->va = a32x_malloc((uint32_t)size);
+            s->size = s->va ? (uint32_t)size : 0;
+            s->valid = false;
+        }
+        if (s && s->va && !s->valid) {
+            void *h = maprange && unmap ? maprange(target, 0, size, 0x0001 /* GL_MAP_READ_BIT */) : NULL;
+            if (h) { memcpy(H(s->va), h, (size_t)size); unmap(target); }
+            else {
+                memset(H(s->va), 0, (size_t)size);
+                static atomic_int said;
+                if (atomic_fetch_add(&said, 1) < 3) tl_log_line("a32: glMapBufferOES: buffer %u (%d bytes) could not be read back; it starts as zeros", name, size);
+            }
+            s->valid = true;
+        }
+        if (s && s->va) { s->mapped = true; p = s->va; }
+        pthread_mutex_unlock(&g_shadow_lk);
+        if (!s) {
+            static atomic_int full;
+            if (!atomic_exchange(&full, 1)) tl_log_line("a32: glMapBufferOES: more than %d mapped buffers; mapping fails", NSHADOW);
+        }
     }
     c->r[0] = p;
 }
@@ -2611,12 +2694,12 @@ static void x_glUnmapBufferOES(a32dyn_cpu *c, void *d)
 {
     static void (*sub)(uint32_t, intptr_t, intptr_t, const void *);
     if (!sub) sub = (void (*)(uint32_t, intptr_t, intptr_t, const void *))tl_egl_resolve("glBufferSubData");
-    uint32_t va = 0, size = 0;
-    pthread_mutex_lock(&g_maps_lk);
-    for (int i = 0; i < 8; i++) if (g_maps[i].va && g_maps[i].target == c->r[0]) { va = g_maps[i].va; size = g_maps[i].size; g_maps[i].va = 0; break; }
-    pthread_mutex_unlock(&g_maps_lk);
+    uint32_t name = bound_buf(c->r[0]), va = 0, size = 0;
+    pthread_mutex_lock(&g_shadow_lk);
+    glshadow *s = name ? shadow_of(name, false) : NULL;
+    if (s && s->mapped) { va = s->va; size = s->size; s->mapped = false; }
+    pthread_mutex_unlock(&g_shadow_lk);
     if (va && sub) sub(c->r[0], 0, (intptr_t)size, H(va));
-    if (va) a32x_free(va);
     c->r[0] = va ? 1 : 0;
 }
 
