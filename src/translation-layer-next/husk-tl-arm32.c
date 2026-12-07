@@ -1717,7 +1717,8 @@ static _Thread_local a32_trail *Tt;
 static struct sigaction Gold_abrt, Gold_segv;
 static volatile int Gdumping;
 
-static void tw(const char *s) { if (s) write(2, s, strlen(s)); }
+void tl_log_raw(const char *s, size_t n);   /* husk-tl-load.c: lock-free copy that the attempt log and the app report show */
+static void tw(const char *s) { if (s) { size_t n = strlen(s); ssize_t w = write(2, s, n); (void)w; tl_log_raw(s, n); } }
 static void tw_hex(uint32_t v)
 {
     char b[11] = "0x";

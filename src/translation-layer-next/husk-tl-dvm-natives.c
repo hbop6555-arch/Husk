@@ -2289,6 +2289,56 @@ NAT(Message_peekData)
     return !tl_jni_pending();
 }
 
+/* VideoView.start(): Husk plays no video. The 3.4 framework's VideoView records the source, says so in the log and posts
+ * onError, and its start() does nothing, so a game that shows an intro video and waits for it to end waited forever:
+ * Flick Tennis' Rolocule logo moves on in onCompletion, and the screen stayed black with the music playing. Android ends
+ * a video it cannot play with onError and then onCompletion; here start() tells the completion listener the video is over.
+ * Never from inside that listener's own onCompletion (a game that loops its video by calling start() there would recurse). */
+static _Thread_local int t_video_completing;
+NAT(VideoView_start)
+{
+    (void)a; (void)ret;
+    if (!self) return npe("VideoView");
+    if (t_video_completing) return true;
+    jvalue l = tl_jni_get_field(self, "mOnCompletion", "Landroid/media/MediaPlayer$OnCompletionListener;");
+    if (tl_jni_pending()) { tl_jni_clear(); return true; }
+    if (!l.l) return true;
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: VideoView.start(): no video playback, so the video ends at once (onCompletion)");
+    jvalue arg; arg.j = 0; arg.l = NULL;
+    t_video_completing = 1;
+    tl_jni_call((jobj *)l.l, "onCompletion", "(Landroid/media/MediaPlayer;)V", &arg);
+    t_video_completing = 0;
+    return !tl_jni_pending();
+}
+
+/* StateSet.stateSetMatches(spec, state), with a null spec matching nothing instead of throwing: any state-set constant the
+ * framework left null (see after_view_clinit in husk-tl-arm32-na.c) that a drawable was built with before it was filled in
+ * would otherwise end the app. Otherwise as the framework's: a null state matches a null or wildcard spec; a 0 in the spec
+ * matches the rest; a positive id must be in the state, a negative one must not. */
+NAT(StateSet_matches)
+{
+    (void)self;
+    jobj *spec = (jobj *)a[0].l, *state = (jobj *)a[1].l;
+    ret->j = 0;
+    const int32_t *sp = spec ? (const int32_t *)spec->arr.data : NULL;
+    uint32_t sn = spec ? spec->arr.len : 0;
+    if (!state) { ret->z = !spec || sn == 0 || sp[0] == 0; return true; }
+    if (!spec) { ret->z = 0; return true; }
+    const int32_t *st = (const int32_t *)state->arr.data;
+    uint32_t tn = state->arr.len;
+    for (uint32_t i = 0; i < sn; i++) {
+        int32_t s = sp[i];
+        if (s == 0) { ret->z = 1; return true; }
+        bool must = s > 0, found = false;
+        int32_t v = must ? s : -s;
+        for (uint32_t k = 0; k < tn; k++) { if (st[k] == 0) break; if (st[k] == v) { found = true; break; } }
+        if (must != found) { ret->z = 0; return true; }
+    }
+    ret->z = 1;
+    return true;
+}
+
 /* Gamevil's NexusFont (Soccer Superstars) without its garbage. The game's native code calls GFA_SetString and then
  * GFA_GetWordwrapPositionEx for every label, every frame, and both cut Strings with substring: v20's allocation sampler
  * charged them ~35,000 Strings a second, and with no collector Husk's memory grew from 0.6 to 2.8 GiB in five minutes until
@@ -2485,6 +2535,8 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
         if (!strcmp(name, "GFA_GetWordwrapPositionEx") && !strcmp(sig, "(F[I)I")) return NexusFont_GetWordwrapPositionEx;
     }
     if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
+    if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "start") && !strcmp(sig, "()V")) return VideoView_start;
+    if (!strcmp(cls, "android/util/StateSet") && !strcmp(name, "stateSetMatches") && !strcmp(sig, "([I[I)Z")) return StateSet_matches;
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;

@@ -367,9 +367,53 @@ static void after_copy_from_buffer(jobj *self, const jvalue *a)
     tl_jni_set_field((jobj *)a[0].l, "position", "I", np);
 }
 
+/*
+ * View's state sets. Husk 3.4's framework (the borrowed dex: Java edits do not apply) gives View the eight state sets it uses
+ * itself and leaves Android's other combinations (ENABLED_SELECTED_STATE_SET, PRESSED_ENABLED_FOCUSED_STATE_SET and the rest)
+ * null. Gamevil's news banner (Cartoon Wars Blade) builds a StateListDrawable with ENABLED_SELECTED_STATE_SET; the null spec
+ * crashed StateSet.stateSetMatches ("Attempt to get length of null array") before the game started. After View's <clinit>,
+ * every combination still null gets its states. Android names them PRESSED, ENABLED, FOCUSED, SELECTED, WINDOW_FOCUSED, in
+ * that order; the attribute ids come from the framework's own single sets.
+ */
+static void after_view_clinit(jobj *self, const jvalue *a)
+{
+    (void)self; (void)a;
+    static const char *part[5] = { "PRESSED", "ENABLED", "FOCUSED", "SELECTED", "WINDOW_FOCUSED" };
+    int32_t attr[5] = { 0x010100a7, 0x0101009e, 0x0101009c, 0x010100a1, 0x0101009d };   /* android.R.attr.state_* */
+    for (int i = 0; i < 5; i++) {
+        char one[48]; snprintf(one, sizeof(one), "%s_STATE_SET", part[i]);
+        jvalue v = tl_jni_get_static("android/view/View", one, "[I");
+        if (tl_jni_pending()) { tl_jni_clear(); continue; }
+        jobj *arr = (jobj *)v.l;
+        if (arr && arr->arr.len >= 1 && arr->arr.data && ((int32_t *)arr->arr.data)[0]) attr[i] = ((int32_t *)arr->arr.data)[0];
+    }
+    int filled = 0;
+    for (int mask = 3; mask < 32; mask++) {
+        if (!(mask & (mask - 1))) continue;          /* the single sets are the framework's own */
+        char name[96] = ""; int32_t ids[5]; uint32_t n = 0;
+        for (int i = 0; i < 5; i++) if (mask & (1 << i)) {
+            if (n) strcat(name, "_");
+            strcat(name, part[i]);
+            ids[n++] = attr[i];
+        }
+        strcat(name, "_STATE_SET");
+        jvalue cur = tl_jni_get_static("android/view/View", name, "[I");
+        if (tl_jni_pending()) { tl_jni_clear(); continue; }
+        if (cur.l) continue;
+        jobj *arr = tl_jni_new_prim_array('I', n);
+        if (!arr || !arr->arr.data) continue;
+        memcpy(arr->arr.data, ids, n * sizeof(int32_t));
+        jvalue v; memset(&v, 0, sizeof(v)); v.l = arr;
+        tl_jni_set_static("android/view/View", name, "[I", v);
+        filled++;
+    }
+    if (filled) tl_log_line("javaapp: %d of View's state sets were null in the framework: filled in", filled);
+}
+
 /* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, "android/view/View") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_view_clinit;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;

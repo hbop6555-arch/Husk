@@ -341,6 +341,24 @@ void tl_log_line(const char *fmt, ...)
 }
 
 /*
+ * Text written where no lock may be taken: the 32-bit layer's freeze watcher and a fatal signal's thread dump write with
+ * write(2), so their reports reached husk-native.log only. The copied attempt log and the app report never showed them
+ * (Football Heroes' freezes: no "*** FREEZE" lines in any pasted log). They are kept here as well, with an atomic
+ * reservation and a memcpy (no lock, no malloc, safe in a signal handler), and husk_tl_attempt_log adds them after the
+ * run's log. Append-only: what does not fit is dropped.
+ */
+static char g_raw_tail[96 * 1024];
+static atomic_size_t g_raw_used;
+void tl_log_raw(const char *s, size_t n)
+{
+    if (!s || !n) return;
+    size_t at = atomic_fetch_add_explicit(&g_raw_used, n, memory_order_relaxed);
+    if (at >= sizeof(g_raw_tail)) return;
+    if (n > sizeof(g_raw_tail) - at) n = sizeof(g_raw_tail) - at;
+    memcpy(g_raw_tail + at, s, n);
+}
+
+/*
  * Finished frames, handed to the UI without a copy.
  *
  * The guest draws into the window's own buffer, which is half-finished for most
@@ -1945,15 +1963,24 @@ bool husk_tl_attempt_done(int *exit_code)
 
 char *husk_tl_attempt_log(void)
 {
+    static const char hdr[] = "\n---- written without a lock (freeze watcher, fatal signal) ----\n";
+    size_t raw = atomic_load_explicit(&g_raw_used, memory_order_relaxed);
+    if (raw > sizeof(g_raw_tail)) raw = sizeof(g_raw_tail);
+    size_t extra = raw ? sizeof(hdr) - 1 + raw : 0;
     pthread_mutex_lock(&g_log_mutex);
-    char *out = NULL;
-    if (!g_run.log.failed && g_run.log.buf) {
-        out = malloc(g_run.log.len + 1);
-        if (out) {
-            memcpy(out, g_run.log.buf, g_run.log.len + 1);
+    bool have = !g_run.log.failed && g_run.log.buf;
+    const char *body = have ? g_run.log.buf : (g_run.log.failed ? "(log lost: out of memory)\n" : "");
+    size_t blen = have ? g_run.log.len : strlen(body);
+    char *out = malloc(blen + extra + 1);
+    if (out) {
+        memcpy(out, body, blen);
+        if (raw) {
+            memcpy(out + blen, hdr, sizeof(hdr) - 1);
+            memcpy(out + blen + sizeof(hdr) - 1, g_raw_tail, raw);
+            /* a reservation whose memcpy is still running reads as zeros: no early end to the C string */
+            for (size_t i = blen + sizeof(hdr) - 1; i < blen + extra; i++) if (!out[i]) out[i] = ' ';
         }
-    } else {
-        out = strdup(g_run.log.failed ? "(log lost: out of memory)\n" : "");
+        out[blen + extra] = '\0';
     }
     pthread_mutex_unlock(&g_log_mutex);
     return out;
