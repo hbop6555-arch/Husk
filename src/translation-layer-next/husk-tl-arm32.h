@@ -37,6 +37,7 @@ void tl_a32_reset(void);                                 /* drop the guest map s
 uint32_t tl_a32_alloc(uint32_t n);                       /* guest heap; 0 if the map is full */
 uint32_t tl_a32_find_exidx(uint32_t pc, uint32_t *count); /* the .ARM.exidx table (and its entries) of the library holding pc */
 uint8_t *tl_a32_host(uint32_t va);
+void tl_a32_abort_report(const uint32_t *r);           /* log abort()'s caller, stack code addresses and C++ type names */
 uint32_t tl_a32_intern_host(void *p);                    /* host pointer as a 32-bit handle */
 void *tl_a32_hostptr(uint32_t h);
 void tl_a32_forget_host(uint32_t h);                   /* the handle's host object is gone */
