@@ -37,6 +37,10 @@ jobs:
           [ -n "$X" ] || X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
           sudo xcode-select -s "$X"
           xcodebuild -version
+          # Xcode 26 keeps the Metal compiler apart, and the macos-15 images lack it: ANGLE then stops with
+          # "cannot execute tool 'metal' due to missing Metal Toolchain". Fetch it when it is not there.
+          xcrun metal -v >/dev/null 2>&1 || sudo xcodebuild -downloadComponent MetalToolchain || xcodebuild -downloadComponent MetalToolchain || true
+          xcrun metal -v || true
           df -h /
           brew install meson ninja pkg-config xcodegen qemu boost cmake
           rustup target add aarch64-apple-ios
