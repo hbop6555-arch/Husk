@@ -82,6 +82,8 @@ static uint8_t Gimp_kind[MAX_IMP];
 static void *Gimp_data[MAX_IMP];
 static bool Gused;
 static int nM;
+static bool Gue3;       /* a mapped library is Unreal Engine 3's (its texture handling is in husk-tl-arm32-libc.c) */
+bool tl_a32_ue3(void) { return Gue3; }
 #define NHPTR 16384
 static void *Hptr[NHPTR];
 static int nHptr = 1;
@@ -319,6 +321,8 @@ void tl_a32_reset(void)
     Gnhand = 1;
     nGfree = 0;
     nM = 0;
+    Gue3 = false;
+    { void a32x_new_game(void); a32x_new_game(); }
     nHptr = 1;
     memset(Ghand, 0, sizeof(Ghand));
     memset(Gpin, 0, sizeof(Gpin));
@@ -1608,6 +1612,7 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
     nM++;
     Gused = true;
     tl_log_line("a32: mapped %s at guest %#x (%u KiB), %d imports", name, base, need / 1024, Gnimp);
+    if (name && (strstr(name, "UnrealEngine3") || strstr(name, "libUE3"))) Gue3 = true;
     (void)nneeded; (void)needed; (void)soname;
     return true;
 }

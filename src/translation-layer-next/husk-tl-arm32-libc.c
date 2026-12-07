@@ -392,6 +392,11 @@ CTYPE(ispunct) CTYPE(isprint) CTYPE(iscntrl) CTYPE(isgraph)
 
 /* ------------------------------------------------------------------ printf and scanf */
 
+/* Some loaded library imports wcslen: its strings are wide (wchar_t is 32 bits on Android), and a %ls argument of its
+ * printf is one of them. A library that never touches wide strings gets bionic's old rule, %ls read as %s: Batman:
+ * Arkham City Lockdown's engine rewrites every %s to %ls and passes char strings, which newer bionic rejects (-1) until
+ * the engine's doubling buffer runs out of memory. */
+static atomic_bool g_wide_user;
 typedef struct { char *b; size_t n, cap; } sbuf;
 static void sb_put(sbuf *s, const char *p, size_t k)
 {
@@ -494,6 +499,20 @@ static void a32_format(sbuf *out, const char *fmt, a32x_args *ar)
             uint32_t va = a32x_arg32(ar);
             const char *s = va ? S(va) : NULL;
             ADD('s'); spec[sl] = 0;
+            uint32_t w0 = len == 1 && s && atomic_load(&g_wide_user) ? ld32(va) : 0x110000u;
+            if (w0 < 0x110000u) {                 /* %ls of a wide-string game: the text as UTF-8 (a char string of three
+                                                     or more bytes is no code point and takes the usual path) */
+                char u[1024]; size_t k = 0;
+                for (uint32_t i = 0, w; k + 5 < sizeof(u) && (w = ld32(va + 4u * i)) != 0 && w < 0x110000u; i++) {
+                    if (w < 0x80) u[k++] = (char)w;
+                    else if (w < 0x800) { u[k++] = (char)(0xC0 | w >> 6); u[k++] = (char)(0x80 | (w & 63)); }
+                    else if (w < 0x10000) { u[k++] = (char)(0xE0 | w >> 12); u[k++] = (char)(0x80 | ((w >> 6) & 63)); u[k++] = (char)(0x80 | (w & 63)); }
+                    else { u[k++] = (char)(0xF0 | w >> 18); u[k++] = (char)(0x80 | ((w >> 12) & 63)); u[k++] = (char)(0x80 | ((w >> 6) & 63)); u[k++] = (char)(0x80 | (w & 63)); }
+                }
+                u[k] = 0;
+                sb_fmt(out, spec, u);
+                break;
+            }
             sb_fmt(out, spec, s ? s : "(null)");
             break;
         }
@@ -3802,6 +3821,476 @@ static void x_gnu_exchange_and_add(a32dyn_cpu *c, void *d)
 }
 static void x_gnu_atomic_add(a32dyn_cpu *c, void *d) { int32_t *p = (int32_t *)(void *)H(c->r[0]); if (p) __atomic_fetch_add(p, (int32_t)c->r[1], __ATOMIC_ACQ_REL); }
 
+/* ------------------------------------------------------------------ Unreal Engine 3 games
+ *
+ * Batman: Arkham City Lockdown (2011, a char-string build for PowerVR) and Batman: Arkham Origins (2013, a wide-string
+ * build for Adreno). The engine draws on a Java thread of its own with a context from Husk's EGL10, and its sound goes
+ * through Java, so what it needs from here is small: a few libc functions, and its textures.
+ *
+ * An Android build of a UE3 game ships ONE texture family, cooked for one GPU maker: Lockdown's expansion file holds
+ * CookedAndroid_PVRTC/, Origins' holds *_ATITC.tfc. The engine picks the files to open from GL_EXTENSIONS (S3TC first),
+ * and a family it picked that is not in its data is a NULL read a few seconds in. So the extension list has to say what
+ * the game's data is: the family is read from the names in the expansion file, the other families are hidden, and one
+ * the iPhone's GPU cannot sample (ATC is Qualcomm's) is decoded as it is uploaded.
+ */
+bool tl_a32_ue3(void);                 /* husk-tl-arm32.c: a library named ...UnrealEngine3... is mapped */
+const char *tl_ld_main_apk(void);      /* husk-tl-ld.c */
+
+static void x_vscanf(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)-1; }       /* stdin has nothing to read */
+static void x_assert(a32dyn_cpu *c, void *d)                                  /* __assert(file, line, expression) */
+{
+    tl_log_line("a32: assertion failed: %s (%s:%u)", S(c->r[2]) ? S(c->r[2]) : "?", S(c->r[0]) ? S(c->r[0]) : "?", c->r[1]);
+    tl_a32_abort_report(c->r);
+    c->r[15] = tl_a32_sentinel();
+}
+/* pause() waits for a signal, and none comes: a second at a time, so "for (;;) pause();" costs nothing */
+static void x_pause(a32dyn_cpu *c, void *d) { sleep(1); set_errno(EINTR); c->r[0] = (uint32_t)-1; }
+static void x_umask(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)umask((mode_t)(c->r[0] & 0777)); }
+static void x_swbuf(a32dyn_cpu *c, void *d) { FILE *f = host_file(c->r[1]); c->r[0] = f ? (uint32_t)fputc((int)c->r[0], f) : (uint32_t)-1; }
+static void x_sysinfo(a32dyn_cpu *c, void *d)   /* 32-bit struct sysinfo: 64 bytes */
+{
+    uint32_t p = c->r[0];
+    if (!H(p)) { set_errno(EFAULT); c->r[0] = (uint32_t)-1; return; }
+    memset(H(p), 0, 64);
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    st32(p, (uint32_t)ts.tv_sec);          /* uptime */
+    st32(p + 16, 0xC0000000u);             /* totalram: 3 GiB, the most its 32 bits can say in bytes */
+    st32(p + 20, 0x60000000u);             /* freeram */
+    st16(p + 40, 200);                     /* procs */
+    st32(p + 52, 1);                       /* mem_unit */
+    c->r[0] = 0;
+}
+static void x_mkstemp(a32dyn_cpu *c, void *d)
+{
+    char b[1100], host[1100];
+    const char *p = gpath(c->r[0], b, sizeof(b));
+    char *g = (char *)H(c->r[0]);
+    if (!p || !g) { set_errno(EINVAL); c->r[0] = (uint32_t)-1; return; }
+    snprintf(host, sizeof(host), "%s", p);
+    int fd = mkstemp(host);
+    size_t hl = strlen(host), gl = strlen(g);
+    if (fd >= 0 && hl >= 6 && gl >= 6) memcpy(g + gl - 6, host + hl - 6, 6);   /* the name it made, where the game reads it */
+    c->r[0] = ret_errno(fd);
+}
+/* wide strings, by hand: Android's wchar_t is 32 bits whatever the host's is */
+static void x_wcsstr(a32dyn_cpu *c, void *d)
+{
+    uint32_t a = c->r[0], b = c->r[1];
+    if (!H(a) || !H(b)) { c->r[0] = 0; return; }
+    for (;; a += 4) {
+        uint32_t i = 0;
+        while (ld32(b + i) && ld32(a + i) == ld32(b + i)) i += 4;
+        if (!ld32(b + i)) { c->r[0] = a; return; }
+        if (!ld32(a + i) || !ld32(a)) { c->r[0] = 0; return; }
+    }
+}
+static void x_wcscat(a32dyn_cpu *c, void *d)
+{
+    uint32_t a = c->r[0], b = c->r[1];
+    if (!H(a) || !H(b)) return;
+    while (ld32(a)) a += 4;
+    for (uint32_t w;; a += 4, b += 4) { w = ld32(b); st32(a, w); if (!w) break; }
+}
+static void x_wcschr(a32dyn_cpu *c, void *d)
+{
+    uint32_t a = c->r[0], ch = c->r[1];
+    for (; H(a); a += 4) { uint32_t w = ld32(a); if (w == ch) { c->r[0] = a; return; } if (!w) break; }
+    c->r[0] = 0;
+}
+static void x_wcsrchr(a32dyn_cpu *c, void *d)
+{
+    uint32_t a = c->r[0], ch = c->r[1], last = 0;
+    for (; H(a); a += 4) { uint32_t w = ld32(a); if (w == ch) last = a; if (!w) break; }
+    c->r[0] = last;
+}
+static void x_wcsncmp(a32dyn_cpu *c, void *d)
+{
+    uint32_t a = c->r[0], b = c->r[1], n = c->r[2];
+    for (; n && H(a) && H(b); n--, a += 4, b += 4) {
+        uint32_t x = ld32(a), y = ld32(b);
+        if (x != y) { c->r[0] = x < y ? (uint32_t)-1 : 1; return; }
+        if (!x) break;
+    }
+    c->r[0] = 0;
+}
+/* swscanf: the text and the format narrowed (both are ASCII where an engine parses numbers); a string conversion would be
+ * stored narrow, which no caller seen so far asks for */
+static void x_swscanf(a32dyn_cpu *c, void *d)
+{
+    char in[2048], f[512];
+    narrow_w(c->r[0], in, sizeof(in)); narrow_w(c->r[1], f, sizeof(f));
+    a32x_args a; a32x_args_regs(&a, c, 2);
+    c->r[0] = (uint32_t)a32_scan(in, f, &a);
+}
+
+/* ---- which texture family the game's data holds: the names in its expansion file(s) say */
+enum { TF_NONE = 0, TF_PVRTC, TF_ATC, TF_S3TC, TF_ETC, TF_N };
+static const char *const tf_name[TF_N] = { "none", "PVRTC", "ATC", "S3TC", "ETC1" };
+static size_t tf_count(const uint8_t *b, size_t n, const char *t)
+{
+    size_t k = strlen(t), hits = 0;
+    for (size_t i = 0; i + k <= n; i++) if (b[i] == (uint8_t)t[0] && !memcmp(b + i, t, k)) { hits++; i += k - 1; }
+    return hits;
+}
+static void tf_scan_file(const char *path, size_t hits[TF_N])
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    /* a UE3 package index is at the start, a zip's directory at the end */
+    long head = size < (6l << 20) ? size : (2l << 20), tail = size > head ? (size - head < (4l << 20) ? size - head : (4l << 20)) : 0;
+    uint8_t *buf = size > 0 ? malloc((size_t)(head > tail ? head : tail)) : NULL;
+    for (int part = 0; buf && part < 2; part++) {
+        long n = part ? tail : head;
+        if (n <= 0 || fseek(f, part ? size - tail : 0, SEEK_SET) != 0) continue;
+        size_t got = fread(buf, 1, (size_t)n, f);
+        hits[TF_PVRTC] += tf_count(buf, got, "PVRTC");
+        hits[TF_ATC] += tf_count(buf, got, "ATITC");
+        hits[TF_S3TC] += tf_count(buf, got, "_DXT");
+        hits[TF_ETC] += tf_count(buf, got, "_ETC");
+    }
+    free(buf);
+    fclose(f);
+}
+static void tf_scan_dir(const char *dir, int depth, size_t hits[TF_N])
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[1400]; snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        size_t l = strlen(e->d_name);
+        if (S_ISDIR(st.st_mode)) { if (depth > 0) tf_scan_dir(p, depth - 1, hits); }
+        else if (l > 4 && !strcmp(e->d_name + l - 4, ".obb")) tf_scan_file(p, hits);
+    }
+    closedir(d);
+}
+static atomic_int g_ue3_fam = -1;
+static char *g_ue3_ext;
+/* a new game in the same session (husk-tl-arm32.c's reset): its data and its strings are its own */
+void a32x_new_game(void) { atomic_store(&g_ue3_fam, -1); g_ue3_ext = NULL; atomic_store(&g_wide_user, false); }
+static int ue3_family(void)
+{
+    int f = atomic_load(&g_ue3_fam);
+    if (f >= 0) return f;
+    size_t hits[TF_N] = { 0 };
+    char root[1100];
+    if (tl_path_resolve("/sdcard/Android/obb", root, sizeof(root))) tf_scan_dir(root, 2, hits);
+    const char *apk = tl_ld_main_apk(), *slash = apk ? strrchr(apk, '/') : NULL;
+    if (slash) { char beside[1100]; snprintf(beside, sizeof(beside), "%.*s/obb", (int)(slash - apk), apk); tf_scan_dir(beside, 1, hits); }
+    size_t all = 0;
+    int best = TF_NONE;
+    for (int k = 1; k < TF_N; k++) { all += hits[k]; if (hits[k] > hits[best]) best = k; }
+    if (best && hits[best] * 5 < all * 4) best = TF_NONE;        /* no clear answer: leave the list alone */
+    tl_log_line("a32: Unreal Engine 3: the expansion file names say its textures are %s (PVRTC %zu, ATC %zu, S3TC %zu, ETC %zu)",
+                tf_name[best], hits[TF_PVRTC], hits[TF_ATC], hits[TF_S3TC], hits[TF_ETC]);
+    atomic_store(&g_ue3_fam, best);
+    return best;
+}
+
+static bool ext_word(const char *list, const char *w)
+{
+    size_t k = strlen(w);
+    for (const char *p = list; (p = strstr(p, w)) != NULL; p += k)
+        if ((p == list || p[-1] == ' ') && (p[k] == ' ' || !p[k])) return true;
+    return false;
+}
+static bool has_ci(const char *s, size_t n, const char *sub)
+{
+    size_t k = strlen(sub);
+    for (size_t i = 0; i + k <= n; i++) { size_t j = 0; while (j < k && tolower((unsigned char)s[i + j]) == sub[j]) j++; if (j == k) return true; }
+    return false;
+}
+/* GL_EXTENSIONS for a UE3 game: the driver's list with every texture family but the game's own taken out. The 2011 engine
+ * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. */
+static const char *ue3_extensions(const char *host)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    int fam = ue3_family();
+    if (fam == TF_NONE || !host) return host;
+    pthread_mutex_lock(&lk);
+    if (!g_ue3_ext) {
+        sbuf o = { 0 };
+        if (fam == TF_PVRTC && !atomic_load(&g_wide_user)) {
+            static const char *const keep[] = {
+                "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_vertex_half_float", "GL_OES_texture_float", "GL_OES_texture_half_float",
+                "GL_OES_element_index_uint", "GL_OES_compressed_ETC1_RGB8_texture", "GL_OES_EGL_image", "GL_OES_EGL_image_external",
+                "GL_OES_depth_texture", "GL_OES_packed_depth_stencil", "GL_OES_texture_npot", "GL_EXT_texture_format_BGRA8888",
+            };
+            for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
+                if (ext_word(host, keep[i])) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, keep[i], strlen(keep[i])); }
+        } else {
+            for (const char *p = host; *p; ) {
+                while (*p == ' ') p++;
+                size_t n = 0; while (p[n] && p[n] != ' ') n++;
+                bool other = has_ci(p, n, "s3tc") || has_ci(p, n, "dxt") || has_ci(p, n, "pvrtc") || has_ci(p, n, "compressed_etc")
+                          || has_ci(p, n, "atitc") || has_ci(p, n, "compressed_atc");
+                bool own = (fam == TF_S3TC && (has_ci(p, n, "s3tc") || has_ci(p, n, "dxt"))) || (fam == TF_ETC && has_ci(p, n, "compressed_etc"));
+                if (n && (!other || own)) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, p, n); }
+                p += n;
+            }
+        }
+        const char *add = fam == TF_PVRTC ? " GL_IMG_texture_compression_pvrtc"
+                        : fam == TF_ATC ? " GL_AMD_compressed_ATC_texture GL_ATI_texture_compression_atitc" : "";
+        sb_put(&o, add, strlen(add));
+        sb_put(&o, "", 1);
+        g_ue3_ext = o.b;
+        tl_log_line("a32: Unreal Engine 3: GL_EXTENSIONS given with %s as the only texture family (%zu characters; the driver's list has %zu)",
+                    tf_name[fam], g_ue3_ext ? strlen(g_ue3_ext) : 0, strlen(host));
+    }
+    pthread_mutex_unlock(&lk);
+    return g_ue3_ext ? g_ue3_ext : host;
+}
+static glent g_getstring = { "glGetString", "si", NULL, false };
+static void gl_get_string(a32dyn_cpu *c, void *data)
+{
+    glent *e = data;
+    if (c->r[0] != 0x1F03 || !tl_a32_ue3()) { gl_call(c, data); return; }
+    if (!e->fn && !e->missing) { e->fn = tl_egl_resolve(e->name); e->missing = !e->fn; }
+    const char *host = e->fn ? (const char *)((const uint8_t *(*)(uint32_t))e->fn)(0x1F03) : NULL;
+    c->r[0] = host ? gconst(ue3_extensions(host)) : 0;
+}
+
+/* ---- ATC (Qualcomm), as S3TC blocks where the GPU takes them, else as RGBA8 */
+static void unpack565(uint32_t c, int *r, int *g, int *b)
+{
+    *r = (int)((c >> 11) & 31) * 255 / 31; *g = (int)((c >> 5) & 63) * 255 / 63; *b = (int)(c & 31) * 255 / 31;
+}
+static uint32_t pack565(int r, int g, int b)
+{
+    r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return ((uint32_t)(r * 31 + 127) / 255 << 11) | ((uint32_t)(g * 63 + 127) / 255 << 5) | ((uint32_t)(b * 31 + 127) / 255);
+}
+/* an ATC colour block's four palette colours */
+static void atc_palette(const uint8_t *blk, int pal[4][3])
+{
+    uint32_t c0 = (uint32_t)blk[0] | (uint32_t)blk[1] << 8, c1 = (uint32_t)blk[2] | (uint32_t)blk[3] << 8;
+    int r0 = (int)((c0 >> 10) & 31) * 255 / 31, g0 = (int)((c0 >> 5) & 31) * 255 / 31, b0 = (int)(c0 & 31) * 255 / 31;
+    int r1, g1, b1; unpack565(c1, &r1, &g1, &b1);
+    if (!(c0 & 0x8000)) {
+        pal[0][0] = r0; pal[0][1] = g0; pal[0][2] = b0;
+        pal[3][0] = r1; pal[3][1] = g1; pal[3][2] = b1;
+        for (int k = 0; k < 3; k++) { pal[1][k] = (2 * pal[0][k] + pal[3][k]) / 3; pal[2][k] = (pal[0][k] + 2 * pal[3][k]) / 3; }
+    } else {
+        pal[0][0] = pal[0][1] = pal[0][2] = 0;
+        pal[2][0] = r0; pal[2][1] = g0; pal[2][2] = b0;
+        pal[3][0] = r1; pal[3][1] = g1; pal[3][2] = b1;
+        for (int k = 0; k < 3; k++) pal[1][k] = pal[2][k] - pal[3][k] / 4;
+    }
+}
+/* one ATC colour block as a four-colour DXT1 block */
+static void atc_to_dxt1(const uint8_t *in, uint8_t *out)
+{
+    int pal[4][3]; atc_palette(in, pal);
+    uint32_t idx = (uint32_t)in[4] | (uint32_t)in[5] << 8 | (uint32_t)in[6] << 16 | (uint32_t)in[7] << 24;
+    uint32_t e0, e1; int ep[2][3];
+    if (!(in[1] & 0x80)) {       /* exact: the endpoints are ATC's */
+        e0 = pack565(pal[0][0], pal[0][1], pal[0][2]); e1 = pack565(pal[3][0], pal[3][1], pal[3][2]);
+    } else {                     /* refit: the darkest and the brightest palette entries in use */
+        int lo = 0, hi = 0, lol = 1 << 30, hil = -1;
+        for (int i = 0; i < 16; i++) {
+            int k = (int)((idx >> (2 * i)) & 3), l = pal[k][0] * 3 + pal[k][1] * 6 + pal[k][2];
+            if (l < lol) { lol = l; lo = k; }
+            if (l > hil) { hil = l; hi = k; }
+        }
+        e0 = pack565(pal[hi][0], pal[hi][1], pal[hi][2]); e1 = pack565(pal[lo][0], pal[lo][1], pal[lo][2]);
+    }
+    if (e0 < e1) { uint32_t t = e0; e0 = e1; e1 = t; }
+    unpack565(e0, &ep[0][0], &ep[0][1], &ep[0][2]); unpack565(e1, &ep[1][0], &ep[1][1], &ep[1][2]);
+    int dp[4][3];
+    for (int k = 0; k < 3; k++) { dp[0][k] = ep[0][k]; dp[1][k] = ep[1][k]; dp[2][k] = (2 * ep[0][k] + ep[1][k]) / 3; dp[3][k] = (ep[0][k] + 2 * ep[1][k]) / 3; }
+    if (e0 == e1) { dp[2][0] = dp[0][0]; dp[2][1] = dp[0][1]; dp[2][2] = dp[0][2]; }      /* three-colour mode */
+    uint32_t o = 0;
+    for (int i = 0; i < 16; i++) {
+        const int *c = pal[(idx >> (2 * i)) & 3];
+        int best = 0, bd = 1 << 30;
+        for (int j = 0; j < 4; j++) {
+            if (e0 == e1 && j == 3) continue;                                             /* index 3 would be transparent black */
+            int dr = c[0] - dp[j][0], dg = c[1] - dp[j][1], db = c[2] - dp[j][2], dd = dr * dr + dg * dg + db * db;
+            if (dd < bd) { bd = dd; best = j; }
+        }
+        o |= (uint32_t)best << (2 * i);
+    }
+    out[0] = (uint8_t)e0; out[1] = (uint8_t)(e0 >> 8); out[2] = (uint8_t)e1; out[3] = (uint8_t)(e1 >> 8);
+    out[4] = (uint8_t)o; out[5] = (uint8_t)(o >> 8); out[6] = (uint8_t)(o >> 16); out[7] = (uint8_t)(o >> 24);
+}
+static void atc_to_dxt(uint32_t fmt, const uint8_t *in, uint8_t *out, size_t blocks)
+{
+    for (size_t b = 0; b < blocks; b++) {
+        if (fmt == 0x8C92) { atc_to_dxt1(in, out); in += 8; out += 8; }
+        else { memcpy(out, in, 8); atc_to_dxt1(in + 8, out + 8); in += 16; out += 16; }   /* the alpha half is DXT3's / DXT5's, bit for bit */
+    }
+}
+static void atc_to_rgba(uint32_t fmt, const uint8_t *in, uint8_t *out, int w, int h)
+{
+    for (int by = 0; by < h; by += 4) for (int bx = 0; bx < w; bx += 4) {
+        const uint8_t *ab = in, *cb = fmt == 0x8C92 ? in : in + 8;
+        in += fmt == 0x8C92 ? 8 : 16;
+        int pal[4][3]; atc_palette(cb, pal);
+        uint32_t idx = (uint32_t)cb[4] | (uint32_t)cb[5] << 8 | (uint32_t)cb[6] << 16 | (uint32_t)cb[7] << 24;
+        int al[8] = { 0 }; uint32_t alo = 0, ahi = 0;
+        if (fmt == 0x87EE) {
+            int a0 = ab[0], a1 = ab[1]; al[0] = a0; al[1] = a1;
+            if (a0 > a1) for (int k = 1; k < 7; k++) al[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+            else { for (int k = 1; k < 5; k++) al[k + 1] = ((5 - k) * a0 + k * a1) / 5; al[6] = 0; al[7] = 255; }
+            alo = (uint32_t)ab[2] | (uint32_t)ab[3] << 8 | (uint32_t)ab[4] << 16; ahi = (uint32_t)ab[5] | (uint32_t)ab[6] << 8 | (uint32_t)ab[7] << 16;
+        }
+        for (int i = 0; i < 16; i++) {
+            int x = bx + (i & 3), y = by + (i >> 2);
+            if (x >= w || y >= h) continue;
+            const int *c = pal[(idx >> (2 * i)) & 3];
+            int a = 255;
+            if (fmt == 0x8C93) a = ((ab[i >> 1] >> ((i & 1) * 4)) & 15) * 17;
+            else if (fmt == 0x87EE) a = al[(i < 8 ? alo >> (3 * i) : ahi >> (3 * (i - 8))) & 7];
+            uint8_t *o = out + ((size_t)y * (size_t)w + (size_t)x) * 4;
+            for (int k = 0; k < 3; k++) o[k] = (uint8_t)(c[k] < 0 ? 0 : c[k] > 255 ? 255 : c[k]);
+            o[3] = (uint8_t)a;
+        }
+    }
+}
+
+/* ---- PVRTC1 (4 and 2 bits a pixel, Morton order) as RGBA8, for a GPU without it or a size Metal refuses (not square) */
+static uint32_t pvr_morton(uint32_t x, uint32_t y, uint32_t bw, uint32_t bh)
+{
+    uint32_t m = bw < bh ? bw : bh, r = 0, s = 0;
+    for (uint32_t b = 1; b < m; b <<= 1, s += 2) { if (y & b) r |= 1u << s; if (x & b) r |= 1u << (s + 1); }
+    uint32_t rest = (bw > bh ? x : y) & ~(m - 1);
+    return r | rest * m;
+}
+static void pvr_colors(uint32_t w, int a[4], int b[4])
+{
+    uint32_t cb = w >> 16, ca = w & 0xFFFF;
+    if (cb & 0x8000) { b[0] = (int)((cb >> 10) & 31); b[1] = (int)((cb >> 5) & 31); b[2] = (int)(cb & 31);
+        b[0] = b[0] << 3 | b[0] >> 2; b[1] = b[1] << 3 | b[1] >> 2; b[2] = b[2] << 3 | b[2] >> 2; b[3] = 255; }
+    else { b[0] = (int)((cb >> 8) & 15); b[1] = (int)((cb >> 4) & 15); b[2] = (int)(cb & 15); b[3] = (int)((cb >> 12) & 7);
+        b[0] = b[0] << 4 | b[0]; b[1] = b[1] << 4 | b[1]; b[2] = b[2] << 4 | b[2]; b[3] = (b[3] << 5) | (b[3] << 2) | (b[3] >> 1); }
+    if (ca & 0x8000) { a[0] = (int)((ca >> 10) & 31); a[1] = (int)((ca >> 5) & 31); a[2] = (int)((ca >> 1) & 15);
+        a[0] = a[0] << 3 | a[0] >> 2; a[1] = a[1] << 3 | a[1] >> 2; a[2] = a[2] << 4 | a[2]; a[3] = 255; }
+    else { a[0] = (int)((ca >> 8) & 15); a[1] = (int)((ca >> 4) & 15); a[2] = (int)((ca >> 1) & 7); a[3] = (int)((ca >> 12) & 7);
+        a[0] = a[0] << 4 | a[0]; a[1] = a[1] << 4 | a[1]; a[2] = (a[2] << 5) | (a[2] << 2) | (a[2] >> 1); a[3] = (a[3] << 5) | (a[3] << 2) | (a[3] >> 1); }
+}
+static uint32_t pvr_word(const uint8_t *src, uint32_t i) { uint32_t v; memcpy(&v, src + 4 * (size_t)i, 4); return v; }
+/* 2 bits a pixel: the weight (0..8) of a pixel that has a stored one */
+static int pvr2_stored(const uint8_t *src, uint32_t bw, uint32_t bh, int x, int y)
+{
+    int tw = (int)bw * 8, th = (int)bh * 4;
+    x = ((x % tw) + tw) % tw; y = ((y % th) + th) % th;
+    uint32_t i = pvr_morton((uint32_t)x / 8, (uint32_t)y / 4, bw, bh) * 2, mod = pvr_word(src, i), cw = pvr_word(src, i + 1);
+    uint32_t lx = (uint32_t)x & 7, ly = (uint32_t)y & 3;
+    if (!(cw & 1)) return ((mod >> (ly * 8 + lx)) & 1) ? 8 : 0;
+    if (mod & 1) { if (mod & (2u << 20)) mod |= 1u << 20; else mod &= ~(1u << 20); }
+    if (mod & 2) mod |= 1; else mod &= ~1u;
+    static const int t[4] = { 0, 3, 5, 8 };
+    return t[(mod >> (2 * (ly * 4 + lx / 2))) & 3];
+}
+static void pvr_to_rgba(const uint8_t *src, uint8_t *dst, uint32_t W, uint32_t H_, bool bpp2)
+{
+    uint32_t bxw = bpp2 ? 8 : 4, bw = (W + bxw - 1) / bxw, bh = (H_ + 3) / 4;
+    if (bw < 2) bw = 2;
+    if (bh < 2) bh = 2;
+    for (uint32_t y = 0; y < H_; y++) for (uint32_t x = 0; x < W; x++) {
+        int px = (int)x - (int)bxw / 2, py = (int)y - 2;                    /* the four blocks whose colours surround this pixel */
+        int bx0 = (px < 0 ? px - (int)bxw + 1 : px) / (int)bxw, by0 = (py < 0 ? py - 3 : py) / 4;
+        int fx = px - bx0 * (int)bxw, fy = py - by0 * 4;
+        int ca[4][4], cb[4][4];
+        for (int j = 0; j < 4; j++) {
+            uint32_t bx = (uint32_t)((bx0 + (j & 1)) + (int)bw) % bw, by = (uint32_t)((by0 + (j >> 1)) + (int)bh) % bh;
+            pvr_colors(pvr_word(src, pvr_morton(bx, by, bw, bh) * 2 + 1), ca[j], cb[j]);
+        }
+        int A[4], B[4];
+        for (int k = 0; k < 4; k++) {
+            int t0 = ca[0][k] * ((int)bxw - fx) + ca[1][k] * fx, t1 = ca[2][k] * ((int)bxw - fx) + ca[3][k] * fx;
+            A[k] = (t0 * (4 - fy) + t1 * fy) / (int)(bxw * 4);
+            t0 = cb[0][k] * ((int)bxw - fx) + cb[1][k] * fx; t1 = cb[2][k] * ((int)bxw - fx) + cb[3][k] * fx;
+            B[k] = (t0 * (4 - fy) + t1 * fy) / (int)(bxw * 4);
+        }
+        uint32_t mi = pvr_morton((x / bxw) % bw, (y / 4) % bh, bw, bh) * 2, mod = pvr_word(src, mi), cw = pvr_word(src, mi + 1);
+        uint32_t lx = x % bxw, ly = y % 4;
+        int punch = 0, m8;
+        if (!bpp2) {
+            uint32_t v = (mod >> (2 * (ly * 4 + lx))) & 3;
+            if (cw & 1) { static const int t[4] = { 0, 4, 4, 8 }; m8 = t[v]; punch = v == 2; }
+            else { static const int t[4] = { 0, 3, 5, 8 }; m8 = t[v]; }
+        } else if (!(cw & 1) || !((lx ^ ly) & 1)) m8 = pvr2_stored(src, bw, bh, (int)x, (int)y);
+        else {                                                              /* a gap of the checkerboard: its stored neighbours */
+            int l = pvr2_stored(src, bw, bh, (int)x - 1, (int)y), r = pvr2_stored(src, bw, bh, (int)x + 1, (int)y);
+            int u = pvr2_stored(src, bw, bh, (int)x, (int)y - 1), dn = pvr2_stored(src, bw, bh, (int)x, (int)y + 1);
+            if (!(mod & 1)) m8 = (l + r + u + dn + 2) / 4;
+            else if (mod & (1u << 20)) m8 = (u + dn + 1) / 2;
+            else m8 = (l + r + 1) / 2;
+        }
+        uint8_t *o = dst + ((size_t)y * W + x) * 4;
+        for (int k = 0; k < 4; k++) { int v = (A[k] * (8 - m8) + B[k] * m8) / 8; o[k] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
+        if (punch) o[3] = 0;
+    }
+}
+
+/* what the GPU's driver takes as it is: bit 0 PVRTC, bit 1 S3TC (asked once a context is current) */
+static int host_tex_caps(void)
+{
+    static atomic_int caps = -1;
+    int v = atomic_load(&caps);
+    if (v >= 0) return v;
+    const uint8_t *(*gs)(uint32_t) = (const uint8_t *(*)(uint32_t))tl_egl_resolve("glGetString");
+    const char *e = gs ? (const char *)gs(0x1F03) : NULL;
+    if (!e) return 0;
+    v = (strstr(e, "texture_compression_pvrtc") ? 1 : 0) | (strstr(e, "texture_compression_s3tc") || strstr(e, "texture_compression_dxt5") ? 2 : 0);
+    atomic_store(&caps, v);
+    tl_log_line("a32: the GPU driver takes PVRTC textures: %s; S3TC: %s", (v & 1) ? "yes" : "no", (v & 2) ? "yes" : "no");
+    return v;
+}
+static glent g_cti = { "glCompressedTexImage2D", "viiiiiiip", NULL, false };
+static glent g_ctsi = { "glCompressedTexSubImage2D", "viiiiiiiip", NULL, false };
+typedef void (*gl_ti_fn)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *);
+typedef void (*gl_cti_fn)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, const void *);
+typedef void (*gl_ctsi_fn)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, const void *);
+/* glCompressedTexImage2D(target, level, format, w, h, border, size, data) and
+ * glCompressedTexSubImage2D(target, level, x, y, w, h, format, size, data) */
+static void gl_compressed_tex(a32dyn_cpu *c, void *data)
+{
+    bool sub = data == (void *)&g_ctsi;
+    uint32_t fmt = sub ? ARG(c, 6) : c->r[2];
+    bool atc = fmt == 0x8C92 || fmt == 0x8C93 || fmt == 0x87EE, pvr = fmt >= 0x8C00 && fmt <= 0x8C03;
+    if (!atc && !pvr) { gl_call(c, data); return; }
+    int32_t w = (int32_t)(sub ? ARG(c, 4) : c->r[3]), h = (int32_t)(sub ? ARG(c, 5) : ARG(c, 4));
+    uint32_t size = sub ? ARG(c, 7) : ARG(c, 6), dva = sub ? ARG(c, 8) : ARG(c, 7);
+    const uint8_t *src = dva ? H(dva) : NULL;
+    int caps = host_tex_caps();
+    if (pvr && (caps & 1) && w == h) { gl_call(c, data); return; }           /* the GPU's own PVRTC (Metal: square ones only) */
+    bool bpp2 = fmt == 0x8C01 || fmt == 0x8C03;
+    size_t blocks = (size_t)((w + 3) / 4) * (size_t)((h + 3) / 4), bs = fmt == 0x8C92 ? 8 : 16;
+    size_t need = atc ? blocks * bs
+                      : (size_t)(w < (bpp2 ? 16 : 8) ? (bpp2 ? 16 : 8) : w) * (size_t)(h < 8 ? 8 : h) * (bpp2 ? 2 : 4) / 8;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (src && size < need) || (dva && !src)) { gl_call(c, data); return; }   /* the driver's error */
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) < 4)
+        tl_log_line("a32: %s texture %dx%d level %d (%u bytes): %s", atc ? "ATC" : "PVRTC", w, h, (int32_t)c->r[1], size,
+                    atc && (caps & 2) ? "re-encoded as S3TC" : "decoded to RGBA8");
+    gl_ti_fn ti = (gl_ti_fn)tl_egl_resolve("glTexImage2D"), tsi = (gl_ti_fn)tl_egl_resolve("glTexSubImage2D");
+    if (atc && (caps & 2)) {
+        gl_cti_fn cti = (gl_cti_fn)tl_egl_resolve("glCompressedTexImage2D");
+        gl_ctsi_fn ctsi = (gl_ctsi_fn)tl_egl_resolve("glCompressedTexSubImage2D");
+        uint32_t dfmt = fmt == 0x8C92 ? 0x83F0 : fmt == 0x8C93 ? 0x83F2 : 0x83F3;
+        uint8_t *buf = src ? malloc(blocks * bs) : NULL;
+        if (buf) atc_to_dxt(fmt, src, buf, blocks);
+        if (sub) { if (ctsi && buf) ctsi(c->r[0], (int32_t)c->r[1], (int32_t)c->r[2], (int32_t)c->r[3], w, h, dfmt, (int32_t)(blocks * bs), buf); }
+        else if (cti) cti(c->r[0], (int32_t)c->r[1], dfmt, w, h, 0, (int32_t)(blocks * bs), buf);
+        free(buf);
+        a32x_note(A32X_TEXUPLOAD, blocks * bs);
+        return;
+    }
+    uint8_t *px = src ? malloc((size_t)w * (size_t)h * 4) : NULL;
+    if (px) { if (atc) atc_to_rgba(fmt, src, px, w, h); else pvr_to_rgba(src, px, (uint32_t)w, (uint32_t)h, bpp2); }
+    if (sub) { if (tsi && px) tsi(c->r[0], (int32_t)c->r[1], (int32_t)c->r[2], (int32_t)c->r[3], w, h, 0x1908, 0x1401, px); }
+    else if (ti) ti(c->r[0], (int32_t)c->r[1], 0x1908, w, h, 0, 0x1908, 0x1401, px);
+    free(px);
+    a32x_note(A32X_TEXUPLOAD, (uint64_t)w * (uint64_t)h * 4);
+}
+
 /* ------------------------------------------------------------------ the table */
 
 typedef struct { const char *name; a32x_fn fn; } xent;
@@ -3912,6 +4401,10 @@ static const xent g_x[] = {
     { "getgid", x_getuid }, { "getegid", x_getuid }, { "sem_timedwait", x_sem_timedwait },
     { "getaddrinfo", x_getaddrinfo }, { "freeaddrinfo", x_freeaddrinfo },
     { "wcslen", x_wcslen }, { "wcscmp", x_wcscmp }, { "wcsncpy", x_wcsncpy }, { "wmemcpy", x_wmemcpy },
+    /* Unreal Engine 3 (Batman: Arkham City Lockdown, Arkham Origins) */
+    { "vscanf", x_vscanf }, { "__assert", x_assert }, { "pause", x_pause }, { "umask", x_umask }, { "__swbuf", x_swbuf },
+    { "sysinfo", x_sysinfo }, { "mkstemp", x_mkstemp }, { "wcsstr", x_wcsstr }, { "wcscat", x_wcscat }, { "wcschr", x_wcschr },
+    { "wcsrchr", x_wcsrchr }, { "wcsncmp", x_wcsncmp }, { "swscanf", x_swscanf },
     { "wmemmove", x_wmemmove }, { "wmemset", x_wmemset }, { "iswalpha", x_iswalpha }, { "iswcntrl", x_iswcntrl },
     { "iswdigit", x_iswdigit }, { "iswprint", x_iswprint }, { "iswpunct", x_iswpunct }, { "iswspace", x_iswspace },
     { "iswxdigit", x_iswxdigit }, { "iswupper", x_iswupper }, { "iswlower", x_iswlower }, { "towlower", x_towlower },
@@ -3976,6 +4469,10 @@ a32x_fn a32x_find(const char *name, void **data)
     if (!strcmp(name, "glMapBufferOES")) return x_glMapBufferOES;
     if (!strcmp(name, "glUnmapBufferOES")) return x_glUnmapBufferOES;
     if (!strcmp(name, "glShaderSource")) { if (data) *data = &g_shadersrc; return gl_shader_source; }
+    if (!strcmp(name, "glGetString")) { if (data) *data = &g_getstring; return gl_get_string; }
+    if (!strcmp(name, "glCompressedTexImage2D")) { if (data) *data = &g_cti; return gl_compressed_tex; }
+    if (!strcmp(name, "glCompressedTexSubImage2D")) { if (data) *data = &g_ctsi; return gl_compressed_tex; }
+    if (!strcmp(name, "wcslen")) atomic_store(&g_wide_user, true);      /* a wide-string game: see g_wide_user */
     if (!strncmp(name, "gl", 2)) {
         bool at_view = !strcmp(name, "glViewport") || !strcmp(name, "glScissor");
         for (size_t i = 0; i < sizeof(g_gl) / sizeof(g_gl[0]); i++)
