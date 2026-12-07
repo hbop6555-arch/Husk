@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -241,6 +242,42 @@ uint32_t tl_a32_find_exidx(uint32_t pc, uint32_t *count)
     return 0;
 }
 uint32_t tl_a32_alloc(uint32_t n) { return Gmem ? halloc(n) : 0; }
+/* abort() from guest code says nothing about why (Football Heroes PRO: std::terminate after team select). Log the
+ * caller and every stack word that points into a loaded library (module index and offset, for a disassembler), and any
+ * C++ type_info near them, whose name string tells which exception was thrown. */
+static int mod_of(uint32_t va) { for (int i = 0; i < nGmods; i++) if (va >= Gmods[i].lo && va < Gmods[i].hi) return i; return -1; }
+static const char *typeinfo_name(uint32_t ti)
+{
+    uint8_t *w = host(ti + 4);
+    if (!w) return NULL;
+    uint32_t np; memcpy(&np, w, 4);
+    if (mod_of(np) < 0) return NULL;
+    const char *n = (const char *)host(np);
+    if (!n || !(isdigit((unsigned char)n[0]) || n[0] == 'N' || n[0] == 'S')) return NULL;
+    int k = 0;
+    while (k < 96 && n[k] && isgraph((unsigned char)n[k])) k++;
+    return (k >= 3 && k < 96 && !n[k]) ? n : NULL;
+}
+void tl_a32_abort_report(const uint32_t *r)
+{
+    int lm = mod_of(r[14]);
+    tl_log_line("a32: abort from lr %#x (lib %d +%#x), r0-r3 %#x %#x %#x %#x, sp %#x", r[14], lm,
+                lm >= 0 ? r[14] - Gmods[lm].lo : 0, r[0], r[1], r[2], r[3], r[13]);
+    char line[512]; int len = 0, shown = 0, types = 0;
+    for (uint32_t a = r[13] & ~3u, end = a + 2048; a < end && shown < 32; a += 4) {
+        uint8_t *w = host(a);
+        if (!w) break;
+        uint32_t v; memcpy(&v, w, 4);
+        int m = mod_of(v);
+        if (m < 0) continue;
+        const char *tn = types < 4 ? typeinfo_name(v) : NULL;
+        if (tn) { types++; tl_log_line("a32:   type_info at sp+%#x: %s", a - r[13], tn); continue; }
+        if (!(v & 1) && (v & 3)) continue;   /* code addresses: thumb (odd) or arm (word-aligned) */
+        len += snprintf(line + len, sizeof(line) - len, " %d+%#x", m, v - Gmods[m].lo);
+        if (++shown % 8 == 0 || len > 400) { tl_log_line("a32:   stack:%s", line); len = 0; }
+    }
+    if (len) tl_log_line("a32:   stack:%s", line);
+}
 uint32_t tl_a32_intern_host(void *p)
 {
     if (!p) return 0;
@@ -354,7 +391,8 @@ static int wrap_memcmp(uint32_t a, uint32_t b, uint32_t n)
     const uint8_t *A = host(a), *B = host(b);
     return (A && B) ? memcmp(A, B, n) : 0;
 }
-static void wrap_abort(void) { tl_log_line("a32: abort()"); CPU.r[R_PC] = SENTINEL; }
+void tl_a32_abort_report(const uint32_t *r);
+static void wrap_abort(void) { tl_log_line("a32: abort()"); tl_a32_abort_report(CPU.r); CPU.r[R_PC] = SENTINEL; }
 static int wrap_log(int prio, uint32_t tag, uint32_t msg)
 {
     (void)prio;
