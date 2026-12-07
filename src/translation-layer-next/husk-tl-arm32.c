@@ -1703,6 +1703,7 @@ typedef struct {
     uint32_t a[TRAIL][4], lr[TRAIL];
     unsigned n;
     volatile int inside;   /* the import at n-1 has not returned yet */
+    volatile int guest;    /* calls into guest code this thread is in now: 0 once it went back to the host or ended */
 } a32_trail;
 static a32_trail *Gtrails[64];
 static int nGtrails;
@@ -1806,7 +1807,8 @@ static void stall_thread_dump(void)
             continue;
         }
         tl_log_line("a32:  thread %d: %u imports in all, %u lately, %s", t, n, d,
-                    T->inside ? "blocked inside its last one:" : d ? "running:" : "in guest code, no imports lately; last ones:");
+                    T->inside ? "blocked inside its last one:" : d ? "running:" :
+                    T->guest ? "in guest code, no imports lately; last ones:" : "out of guest code (done, or back in the host); last ones:");
         stall_trail_print(t, n);
     }
 }
@@ -1830,6 +1832,9 @@ static void stall_quiet_threads(void)
             continue;
         }
         if (Gq_busy[t]) Gq_busy[t]--;
+        /* a thread out of guest code (its work done and back in the host, or ended) is not stuck: Football Heroes
+         * Online's finished loader threads filled all six reports in v20, so a real hang could not have been named */
+        if (!T->inside && !T->guest) continue;
         if (++Gq_quiet[t] == 4 && Gq_busy[t] && !Gq_said[t] && Gq_reports < 6) {
             Gq_said[t] = 1; Gq_reports++;
             tl_log_line("a32: thread %d made %u imports, then none for 20 s while frames go on; %s", t, n,
@@ -2526,6 +2531,8 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
 
 int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
+    a32_trail *T = trail_me();
+    if (T) T->guest++;
     int nested = Gdepth++;
     /* The interpreter has one CPU for every thread; on Dynarmic each thread has its own, so guest threads run at once. */
     bool lk = !nested && !a32dyn_ready();
@@ -2533,6 +2540,7 @@ int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
     int32_t r = a32_call_inner(pc, r0, r1, r2, r3);
     --Gdepth;
     if (lk) pthread_mutex_unlock(&Glk);
+    if (T) T->guest--;
     return r;
 }
 

@@ -691,7 +691,16 @@ void tl_inq_touch(int phase, int id, float x, float y)
     for (int i = 0; i < IQ.nptr; i++) if (IQ.pid[i] == id) idx = i;
     int action;
     if (phase == 0) {
-        if (idx < 0 && IQ.nptr < 10) { idx = IQ.nptr++; IQ.pid[idx] = id; }
+        /* Android keeps a motion event's pointers sorted by pointer id, so a finger that comes back with a low id takes a low
+         * index. Appending it instead made index and id disagree, and Football Heroes passes the POINTER_DOWN / POINTER_UP
+         * index on as the touch id: hold the stick, touch a button, lift and re-press the stick, and the game then tracked
+         * the wrong finger (its tutorials' hold-and-drag and punch steps never completed). */
+        if (idx < 0 && IQ.nptr < 10) {
+            idx = 0;
+            while (idx < IQ.nptr && IQ.pid[idx] < id) idx++;
+            for (int i = IQ.nptr; i > idx; i--) { IQ.pid[i] = IQ.pid[i - 1]; IQ.px[i] = IQ.px[i - 1]; IQ.py[i] = IQ.py[i - 1]; }
+            IQ.nptr++; IQ.pid[idx] = id;
+        }
         if (idx < 0) { pthread_mutex_unlock(&IQ.mu); return; }
         IQ.px[idx] = x; IQ.py[idx] = y;
         action = IQ.nptr == 1 ? 0 /* DOWN */ : (5 /* POINTER_DOWN */ | (idx << 8));
