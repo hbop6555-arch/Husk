@@ -576,11 +576,17 @@ static uint32_t wrap_cond_wait(uint32_t cv, uint32_t mu, uint32_t a, uint32_t b)
     if (lk) { pthread_mutex_lock(&Glk); Gdepth = depth; }
     return (uint32_t)r;
 }
+/* bionic's 32-bit pthread_attr_t is 24 bytes: flags, stack_base, stack_size, guard_size, sched_policy, sched_priority
+ * (only LP64 adds 16 reserved bytes). This cleared 36, and a game's attr is a local: the 12 bytes past it are whatever
+ * the compiler put above it, often the saved registers of the function or its stack canary. Score!'s
+ * XGSThread_CreateThread came back with r4-r6 zeroed, so CXGSFile_AsyncQueue's constructor returned NULL and every
+ * compressed asset (all its fonts) failed to stream; android_native_app_glue's ANativeActivity_onCreate hit
+ * __stack_chk_fail (Football Heroes Online's start-up abort). The PC harness showed both. Fill it as bionic does. */
 static uint32_t wrap_attr_init(uint32_t attr, uint32_t a, uint32_t b, uint32_t c)
 {
     (void)a; (void)b; (void)c;
     uint32_t *o = (uint32_t *)host(attr);
-    if (o) memset(o, 0, 36);
+    if (o) { memset(o, 0, 24); o[2] = 1u << 20; o[3] = 4096; }   /* stack_size as x_pthread_create gives, one guard page */
     return 0;
 }
 static uint32_t wrap_attr_set(uint32_t attr, uint32_t v, uint32_t a, uint32_t b) { (void)attr; (void)v; (void)a; (void)b; return 0; }
