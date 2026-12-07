@@ -45,6 +45,8 @@ cd "$WK/Source/ThirdParty/ANGLE"
 # is turned off rather than the target raised. Husk deploys to 15.5 (TrollStore
 # and Dopamine devices), and ANGLE is built to match.
 ALIASES="$GPU/angle-aliases.txt"
+# ci-macos15 branches: the newest Xcode on the macos-15 images (26.3) rejects ANGLE's thread-safety annotations on
+# std::mutex as errors (26.6's libc++ annotates it); warnings stay warnings here.
 
 angle_build () {
     # The alias flag has to reach xcodebuild as ONE argument. Written inline as
@@ -67,8 +69,8 @@ angle_build () {
         CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
         WK_AVAILABILITY_OVERLAY_FLAGS="" WK_AVAILABILITY_OVERLAY_SWIFT_FLAGS="" \
         IPHONEOS_DEPLOYMENT_TARGET="15.5" \
-        OTHER_CFLAGS='$(inherited) -Wno-unguarded-availability-new' \
-        OTHER_CPLUSPLUSFLAGS='$(inherited) -Wno-unguarded-availability-new' \
+        OTHER_CFLAGS='$(inherited) -Wno-unguarded-availability-new -Wno-thread-safety -Wno-error' \
+        OTHER_CPLUSPLUSFLAGS='$(inherited) -Wno-unguarded-availability-new -Wno-thread-safety -Wno-error' \
         ${ldflags[@]+"${ldflags[@]}"} \
         > "$LOG" 2>&1 \
       || { echo "ANGLE build failed; last errors:" >&2
