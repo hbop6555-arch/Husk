@@ -2302,6 +2302,39 @@ NAT(Message_peekData)
 #define NEXUS "com/gamevil/nexus2/NexusFont"
 static struct { jobj *s; int32_t n; jobj *sub; } g_nexus_memo[4096];
 static pthread_mutex_t g_nexus_lk = PTHREAD_MUTEX_INITIALIZER;
+/* The same prefix by its text: v21 on the phone still made ~500 to 3,500 substrings a second in a match, because the
+ * String the game passes is a different object from frame to frame (a label it rebuilds) or collides in the table above,
+ * while the text itself repeats. Same characters, same String: a label redrawn every frame costs one String, once. */
+#define NEXUS_TEXT 8192
+static struct { uint32_t h; int32_t n; jobj *sub; } g_nexus_text[NEXUS_TEXT];
+static jobj *nexus_prefix_by_text(jobj *s, int32_t n)
+{
+    int32_t len = 0;
+    const uint16_t *c = tl_dvm_string_chars(s, &len);
+    if (!c || n > len) return NULL;
+    uint32_t h = 2166136261u;
+    for (int32_t i = 0; i < n; i++) { h ^= c[i]; h *= 16777619u; }
+    h ^= (uint32_t)n;
+    jobj *hit = NULL; int free_slot = -1;
+    pthread_mutex_lock(&g_nexus_lk);
+    for (int k = 0; k < 4 && !hit; k++) {
+        int slot = (int)((h + (uint32_t)k) & (NEXUS_TEXT - 1));
+        if (!g_nexus_text[slot].sub) { if (free_slot < 0) free_slot = slot; continue; }
+        if (g_nexus_text[slot].h != h || g_nexus_text[slot].n != n) continue;
+        int32_t m = 0;
+        const uint16_t *e = tl_dvm_string_chars(g_nexus_text[slot].sub, &m);
+        if (e && m == n && !memcmp(e, c, (size_t)n * 2)) hit = g_nexus_text[slot].sub;
+    }
+    pthread_mutex_unlock(&g_nexus_lk);
+    if (hit) return hit;
+    jobj *sub = tl_dvm_string_u16(c, n);
+    if (!sub) return NULL;
+    pthread_mutex_lock(&g_nexus_lk);
+    int slot = free_slot >= 0 ? free_slot : (int)(h & (NEXUS_TEXT - 1));   /* a full run of four: the old entry is dropped (it stays allocated) */
+    g_nexus_text[slot].h = h; g_nexus_text[slot].n = n; g_nexus_text[slot].sub = sub;
+    pthread_mutex_unlock(&g_nexus_lk);
+    return sub;
+}
 NAT(NexusFont_SetString)
 {
     (void)self;
@@ -2317,10 +2350,13 @@ NAT(NexusFont_SetString)
             pthread_mutex_lock(&g_nexus_lk);
             if (g_nexus_memo[h].s == s && g_nexus_memo[h].n == n) sub = g_nexus_memo[h].sub;
             pthread_mutex_unlock(&g_nexus_lk);
+            if (!sub) sub = nexus_prefix_by_text(s, n);
             if (!sub) {
                 jvalue ab[2]; ab[0].i = 0; ab[1].i = n;
                 sub = tl_jni_call(s, "substring", "(II)Ljava/lang/String;", ab).l;
                 if (tl_jni_pending()) return false;
+            }
+            if (sub) {
                 pthread_mutex_lock(&g_nexus_lk);
                 g_nexus_memo[h].s = s; g_nexus_memo[h].n = n; g_nexus_memo[h].sub = sub;
                 pthread_mutex_unlock(&g_nexus_lk);
@@ -2363,8 +2399,40 @@ NAT(NexusFont_GetWordwrapPositionEx)
     return true;
 }
 
+/* ConnectivityManager.getActiveNetworkInfo / getNetworkInfo: the framework's (from Husk 3.4) makes a new NetworkInfo on every
+ * call, and NetworkInfo holds no state (Object.<init> only; every getter is a constant: connected, WIFI). Football Heroes PRO
+ * and Online poll it from native code all the time (PROActivity.IsConnected and IsConnectedWifi: on Android in BlueStacks,
+ * ~700 objects a second at the menus, nearly all of the game's Java allocation there); with no collector each poll was an
+ * object kept for good. One shared NetworkInfo answers every call. */
+static jobj *g_netinfo;
+static pthread_mutex_t g_netinfo_lk = PTHREAD_MUTEX_INITIALIZER;
+static jobj *shared_netinfo(void)
+{
+    pthread_mutex_lock(&g_netinfo_lk);
+    if (!g_netinfo) {
+        jobj *o = tl_jni_new_object(tl_jni_class("android/net/NetworkInfo"));
+        if (o) {
+            tl_jni_call(o, "<init>", "()V", NULL);
+            if (tl_jni_pending()) tl_jni_clear();
+            g_netinfo = o;
+        }
+    }
+    jobj *o = g_netinfo;
+    pthread_mutex_unlock(&g_netinfo_lk);
+    return o;
+}
+NAT(CM_getActiveNetworkInfo) { (void)self; (void)a; *ret = L(shared_netinfo()); return true; }
+NAT(CM_getNetworkInfoNetwork) { (void)self; (void)a; *ret = L(shared_netinfo()); return true; }
+/* by type: Wi-Fi (1) is the one network there is; any other type has none, as the framework's own answer says */
+NAT(CM_getNetworkInfoType) { (void)self; *ret = L(a[0].i == 1 ? shared_netinfo() : NULL); return true; }
+
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, "android/net/ConnectivityManager")) {
+        if (!strcmp(name, "getActiveNetworkInfo") && !strcmp(sig, "()Landroid/net/NetworkInfo;")) return CM_getActiveNetworkInfo;
+        if (!strcmp(name, "getNetworkInfo") && !strcmp(sig, "(I)Landroid/net/NetworkInfo;")) return CM_getNetworkInfoType;
+        if (!strcmp(name, "getNetworkInfo") && !strcmp(sig, "(Landroid/net/Network;)Landroid/net/NetworkInfo;")) return CM_getNetworkInfoNetwork;
+    }
     if (!strcmp(cls, NEXUS)) {
         if (!strcmp(name, "GFA_SetString") && !strcmp(sig, "(Ljava/lang/String;I)V")) return NexusFont_SetString;
         if (!strcmp(name, "GFA_GetWordwrapPositionEx") && !strcmp(sig, "(F[I)I")) return NexusFont_GetWordwrapPositionEx;
