@@ -2792,6 +2792,9 @@ static const xent g_x[] = {
     { "__umodsi3", x___umodsi3 }, { "__moddi3", x___moddi3 }, { "__umoddi3", x___umoddi3 }, { "bcopy", x_bcopy },
     { "isblank", x_isblank }, { "fputwc", x_fputwc }, { "vasprintf", x_vasprintf }, { "inet_pton", x_inet_pton },
     { "gai_strerror", x_gai_strerror }, { "dl_unwind_find_exidx", x_dl_unwind_find_exidx },
+    /* the older GNU name: STLport/gabi++ (Football Heroes PRO) asks for it weakly; without it the unwinder sees no table for
+     * the game library and every C++ throw ends in std::terminate */
+    { "__gnu_Unwind_Find_exidx", x_dl_unwind_find_exidx },
     { "AMotionEvent_getHistorySize", x_AMotionEvent_getHistorySize }, { "AMotionEvent_getHistoricalAxisValue", x_AMotionEvent_getHistoricalAxisValue },
     { "rint", x_rint }, { "__isfinite", x_isfinite }, { "memmem", x_memmem }, { "gethostname", x_gethostname },
     { "chmod", x_chmod }, { "fchmod", x_fchmod }, { "fchown", x_ok }, { "ftruncate", x_ftruncate }, { "utimes", x_utimes },
