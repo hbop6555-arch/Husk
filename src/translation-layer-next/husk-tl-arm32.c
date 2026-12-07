@@ -1782,6 +1782,10 @@ static void trail_chain(const struct sigaction *old, int sig, siginfo_t *si, voi
     if (old->sa_handler == SIG_DFL) { signal(sig, SIG_DFL); raise(sig); return; }
     old->sa_handler(sig);
 }
+/* husk-ios-jit.c's trap guard calls this for a SIGTRAP or SIGBUS it does not own: those two are its signals, and
+ * a crash on them otherwise leaves no trail. */
+void husk_fatal_signal_extra(int sig);
+void husk_fatal_signal_extra(int sig) { trail_dump(sig); }
 static void trail_signal(int sig, siginfo_t *si, void *uc)
 {
     trail_dump(sig);

@@ -33,6 +33,7 @@
 #include <sys/ucontext.h>   /* not <ucontext.h>: that one #errors without _XOPEN_SOURCE */
 #include <unistd.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 
 /*
  * Provide pipe2 for iOS systems where libc does not export it.
@@ -150,6 +151,44 @@ static _Thread_local bool g_expecting_jit_trap;
 static struct sigaction g_prev_sigtrap;
 static struct sigaction g_prev_sigbus;
 
+/* Other parts of Husk add to the report of a fatal trap or bus error (the 32-bit layer prints each guest thread's
+ * last imports); this weak default adds nothing. */
+__attribute__((weak)) void husk_fatal_signal_extra(int sig) { (void)sig; }
+
+static void trap_w(const char *s) { if (s) (void)!write(2, s, strlen(s)); }
+static void trap_hex(uint64_t v)
+{
+    char b[19] = "0x";
+    for (int i = 0; i < 16; i++) b[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15];
+    b[18] = 0;
+    trap_w(b);
+}
+static void trap_where(uint64_t a)
+{
+    Dl_info di;
+    if (a && dladdr((void *)(uintptr_t)a, &di) && di.dli_fname) {
+        const char *f = strrchr(di.dli_fname, '/');
+        trap_w(" ("); trap_w(f ? f + 1 : di.dli_fname); trap_w("+"); trap_hex(a - (uint64_t)(uintptr_t)di.dli_fbase);
+        if (di.dli_sname) { trap_w(" "); trap_w(di.dli_sname); }
+        trap_w(")");
+    }
+}
+/* A trap or bus error the guard does not own kills the app, and nothing else in Husk catches these two signals, so
+ * this is the only line a crash like that leaves in husk-native.log (stderr is a file: it survives the process). */
+static void husk_fatal_trap_note(int sig, void *ctx)
+{
+    trap_w(sig == SIGTRAP ? "\n*** FATAL SIGNAL 5 (trap: brk, __builtin_trap or a runtime check) -- process is dying ***\n"
+                          : "\n*** FATAL SIGNAL 10 (bus error: bad memory access) -- process is dying ***\n");
+    if (ctx) {
+        ucontext_t *uc = (ucontext_t *)ctx;
+        uint64_t pc = uc->uc_mcontext->__ss.__pc, lr = uc->uc_mcontext->__ss.__lr;
+        trap_w("*** at pc "); trap_hex(pc); trap_where(pc);
+        trap_w("\n*** lr "); trap_hex(lr); trap_where(lr);
+        trap_w(", fault address "); trap_hex(uc->uc_mcontext->__es.__far); trap_w("\n");
+    }
+    husk_fatal_signal_extra(sig);
+}
+
 static void husk_trap_handler(int sig, siginfo_t *info, void *ctx)
 {
     (void)info;
@@ -162,8 +201,9 @@ static void husk_trap_handler(int sig, siginfo_t *info, void *ctx)
         return;
     }
 
-    /* Not ours: restore and re-raise so a genuine breakpoint or bus error is
-     * not silently swallowed. */
+    /* Not ours: say so in the log, then restore and re-raise so a genuine
+     * breakpoint or bus error is not silently swallowed. */
+    husk_fatal_trap_note(sig, ctx);
     struct sigaction *prev = (sig == SIGTRAP) ? &g_prev_sigtrap : &g_prev_sigbus;
     sigaction(sig, prev, NULL);
     raise(sig);

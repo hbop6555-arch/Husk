@@ -186,8 +186,10 @@ static void *heartbeat_thread(void *arg)
             tl_jni_alloc_report(&jo, &jb, top, sizeof(top));
             malloc_statistics_t ms = { 0 };
             malloc_zone_statistics(NULL, &ms);
-            tl_log_line("mem: Java +%llu objects (+%llu KiB) in 3s%s%s; malloc in use %zu MiB",
-                        (unsigned long long)jo, (unsigned long long)(jb >> 10), top[0] ? "; most: " : "", top, ms.size_in_use >> 20);
+            /* the first report holds everything since launch (Java's own start-up and the game's loading), not 3 s */
+            tl_log_line("mem: Java +%llu objects (+%llu KiB) %s%s%s; malloc in use %zu MiB",
+                        (unsigned long long)jo, (unsigned long long)(jb >> 10), tick == 40 ? "since launch" : "in 3s",
+                        top[0] ? "; most: " : "", top, ms.size_in_use >> 20);
             char sites[1600];
             tl_jni_alloc_sites(sites, sizeof(sites));
             if (sites[0]) tl_log_line("mem: made by: %s", sites);
