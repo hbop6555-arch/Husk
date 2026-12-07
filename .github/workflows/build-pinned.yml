@@ -8,7 +8,7 @@ on:
         default: false
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15   # ci-macos15 branch: a second Mac pool, for when macos-26 has no runner
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +26,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/ios-arm64
-          key: husk-x27-deps-${{ github.run_id }}
-          restore-keys: husk-x27-deps-
+          key: husk-m15-deps-${{ github.run_id }}
+          restore-keys: husk-m15-deps-
       - name: Tools
         run: |
           set -x
@@ -90,7 +90,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/ios-arm64
-          key: husk-x27-deps-${{ github.run_id }}
+          key: husk-m15-deps-${{ github.run_id }}
       - name: Disk
         if: always()
         run: df -h /
