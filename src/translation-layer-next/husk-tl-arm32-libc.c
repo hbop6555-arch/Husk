@@ -2679,12 +2679,12 @@ void a32x_note(int what, uint64_t bytes)
     uint64_t n[A32X_NSTATS], b[A32X_NSTATS];
     for (int i = 0; i < A32X_NSTATS; i++) { n[i] = atomic_exchange(&g_nstat[i], 0); b[i] = atomic_exchange(&g_bstat[i], 0); }
     tl_log_line("a32: last %llds: %llu Java strings (%llu KiB), %llu Java arrays (%llu KiB), %llu texture uploads (%llu KiB), "
-                "%llu textures made, %llu deleted, %llu buffer uploads (%llu KiB)", (long long)(now - last),
+                "%llu textures made, %llu deleted, %llu buffer uploads (%llu KiB), %llu GL errors", (long long)(now - last),
                 (unsigned long long)n[A32X_JSTRING], (unsigned long long)(b[A32X_JSTRING] >> 10),
                 (unsigned long long)n[A32X_JARRAY], (unsigned long long)(b[A32X_JARRAY] >> 10),
                 (unsigned long long)n[A32X_TEXUPLOAD], (unsigned long long)(b[A32X_TEXUPLOAD] >> 10),
                 (unsigned long long)b[A32X_TEXGEN], (unsigned long long)b[A32X_TEXDEL],
-                (unsigned long long)n[A32X_BUFDATA], (unsigned long long)(b[A32X_BUFDATA] >> 10));
+                (unsigned long long)n[A32X_BUFDATA], (unsigned long long)(b[A32X_BUFDATA] >> 10), (unsigned long long)n[A32X_GLERR]);
 }
 
 /* ------------------------------------------------------------------ GLES 1 and 2 */
@@ -2751,6 +2751,92 @@ static void shadow_note(const char *name, a32dyn_cpu *c)
 typedef uint64_t (*glcall_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                               float, float, float, float, float, float, float, float);
 
+/* GL errors. After every call the driver's error flag is read; the first error of a kind (call and code) is logged with the
+ * call's arguments, so a game that draws wrongly says which call the driver refused (Arkham Origins' missing text, Football
+ * Heroes Online's patched textures). The error is kept for the game: its own glGetError returns it, as GL would. Calls Husk
+ * makes for the game outside this function (shader source, ATC textures, mapped buffers) are seen at the next call. */
+static _Thread_local uint32_t t_gl_err;
+static uint32_t (*g_gl_geterr)(void);
+static void gl_err_note(const glent *e, const a32dyn_cpu *c, uint32_t err)
+{
+    a32x_note(A32X_GLERR, 1);
+    static struct { const glent *e; uint32_t err; } seen[96];
+    static int nseen;
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lk);
+    bool fresh = nseen < 96;
+    for (int i = 0; i < nseen; i++) if (seen[i].e == e && seen[i].err == err) { fresh = false; break; }
+    if (fresh) { seen[nseen].e = e; seen[nseen].err = err; nseen++; }
+    pthread_mutex_unlock(&lk);
+    if (!fresh) return;
+    char args[160] = "";
+    size_t l = 0;
+    int nargs = (int)strlen(e->sig) - 1;
+    for (int k = 0; k < nargs && k < 10 && l + 14 < sizeof(args); k++)
+        l += (size_t)snprintf(args + l, sizeof(args) - l, "%s%#x", k ? ", " : "", ARG(c, k));
+    const char *what = err == 0x500 ? "invalid enum" : err == 0x501 ? "invalid value" : err == 0x502 ? "invalid operation"
+                     : err == 0x505 ? "out of memory" : err == 0x506 ? "invalid framebuffer operation" : "?";
+    tl_log_line("gl: %s(%s) -> error 0x%x (%s), the first of its kind (or a call Husk made just before it)", e->name, args, err, what);
+}
+/* Shader compiles: a shader the driver refuses is logged with its errors and the lines they point at. A game that checks
+ * the compile status itself never links the program, so the link log alone missed it. The source is kept from
+ * glShaderSource until the compile. */
+static struct { uint32_t sh; char *src; } g_shsrc[64];
+static pthread_mutex_t g_shsrc_lk = PTHREAD_MUTEX_INITIALIZER;
+static void shsrc_keep(uint32_t sh, char *src)                  /* takes src */
+{
+    pthread_mutex_lock(&g_shsrc_lk);
+    int slot = -1;
+    for (int i = 0; i < 64; i++) if (g_shsrc[i].sh == sh) { slot = i; break; }
+    if (slot < 0) for (int i = 0; i < 64; i++) if (!g_shsrc[i].sh) { slot = i; break; }
+    if (slot < 0) slot = (int)(sh % 64);
+    free(g_shsrc[slot].src);
+    g_shsrc[slot].sh = sh; g_shsrc[slot].src = src;
+    pthread_mutex_unlock(&g_shsrc_lk);
+}
+static char *shsrc_take(uint32_t sh)
+{
+    char *r = NULL;
+    pthread_mutex_lock(&g_shsrc_lk);
+    for (int i = 0; i < 64; i++) if (g_shsrc[i].sh == sh) { r = g_shsrc[i].src; g_shsrc[i].sh = 0; g_shsrc[i].src = NULL; break; }
+    pthread_mutex_unlock(&g_shsrc_lk);
+    return r;
+}
+static void gl_compiled(uint32_t sh)
+{
+    char *src = shsrc_take(sh);
+    static void (*getiv)(uint32_t, uint32_t, int32_t *);
+    static void (*getlog)(uint32_t, int32_t, int32_t *, char *);
+    if (!getiv) getiv = (void (*)(uint32_t, uint32_t, int32_t *))tl_egl_resolve("glGetShaderiv");
+    if (!getlog) getlog = (void (*)(uint32_t, int32_t, int32_t *, char *))tl_egl_resolve("glGetShaderInfoLog");
+    int32_t ok = 1;
+    if (getiv) getiv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+    if (ok) { free(src); return; }
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) >= 10) { free(src); return; }
+    char log[1200] = "";
+    int32_t n = 0;
+    if (getlog) getlog(sh, (int32_t)sizeof(log) - 1, &n, log);
+    for (char *q = log; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+    tl_log_line("gl: shader %u did not compile: %s", sh, log);
+    /* ANGLE writes "ERROR: 0:<line>: ..."; show those lines of the source */
+    if (src) {
+        int shown = 0;
+        for (const char *q = strstr(log, "0:"); q && shown < 4; q = strstr(q + 2, "0:")) {
+            int line = atoi(q + 2);
+            if (line <= 0) continue;
+            const char *p = src;
+            for (int k = 1; k < line && p; k++) { p = strchr(p, '\n'); if (p) p++; }
+            if (!p) continue;
+            const char *end = strchr(p, '\n');
+            int len = end ? (int)(end - p) : (int)strlen(p);
+            tl_log_line("gl:   line %d: %.*s", line, len > 200 ? 200 : len, p);
+            shown++;
+        }
+    }
+    free(src);
+}
+
 static void gl_call(a32dyn_cpu *c, void *data)
 {
     glent *e = data;
@@ -2759,6 +2845,8 @@ static void gl_call(a32dyn_cpu *c, void *data)
         if (!e->fn) { e->missing = true; tl_log_line("a32: %s is not in the GL driver", e->name); }
     }
     if (!e->fn) { c->r[0] = 0; return; }
+    bool geterr = e->sig[0] == 'i' && e->name[2] == 'G' && !strcmp(e->name, "glGetError");
+    if (geterr && t_gl_err) { c->r[0] = t_gl_err; t_gl_err = 0; return; }
     /* Text is mostly single-channel textures (a font page, a glyph cache: alpha, luminance, red). The first few such uploads
      * and the driver's answer, for a game that shows no text (Arkham Origins). Format is argument 6 of both calls. */
     bool onech = false;
@@ -2787,11 +2875,26 @@ static void gl_call(a32dyn_cpu *c, void *data)
     }
     uint64_t r = ((glcall_fn)e->fn)(I[0], I[1], I[2], I[3], I[4], I[5], I[6], I[7], I[8], I[9],
                                     Fv[0], Fv[1], Fv[2], Fv[3], Fv[4], Fv[5], Fv[6], Fv[7]);
+    if (e->name[2] == 'T' || e->name[2] == 'C' || e->name[2] == 'G') {
+        /* a texture upload: flushed when this thread shows no frames (a loading thread; husk-tl-egl.c) */
+        if (!strcmp(e->name, "glTexImage2D") || !strcmp(e->name, "glTexSubImage2D") || !strcmp(e->name, "glCompressedTexImage2D")
+            || !strcmp(e->name, "glCompressedTexSubImage2D") || !strcmp(e->name, "glGenerateMipmap")) {
+            void tl_egl_after_upload(void);
+            tl_egl_after_upload();
+        }
+    }
+    uint32_t err = 0;
+    if (!geterr) {
+        if (!g_gl_geterr) g_gl_geterr = (uint32_t (*)(void))tl_egl_resolve("glGetError");
+        if (g_gl_geterr && (err = g_gl_geterr()) != 0) {
+            if (!t_gl_err) t_gl_err = err;
+            gl_err_note(e, c, err);
+        }
+        if (e->name[2] == 'C' && !strcmp(e->name, "glCompileShader")) gl_compiled(c->r[0]);
+    }
     if (onech) {
         static atomic_int said;
         if (atomic_fetch_add(&said, 1) < 6) {
-            uint32_t (*geterr)(void) = (uint32_t (*)(void))tl_egl_resolve("glGetError");
-            uint32_t err = geterr ? geterr() : 0;
             tl_log_line("gl: %s of a one-channel texture: internal format 0x%x, %dx%d, format 0x%x, type 0x%x, data %s -> error 0x%x",
                         e->name, e->name[5] == 'S' ? 0 : ARG(c, 2), (int32_t)ARG(c, 3 + (e->name[5] == 'S')),
                         (int32_t)ARG(c, 4 + (e->name[5] == 'S')), ARG(c, 6), ARG(c, 7), ARG(c, 8) ? "given" : "none", err);
@@ -2834,6 +2937,20 @@ static void gl_shader_source(a32dyn_cpu *c, void *data)
     const char *src[64];
     for (uint32_t i = 0; i < n; i++) src[i] = S(ld32(c->r[2] + 4 * i));
     ((void (*)(uint32_t, int32_t, const char *const *, const int32_t *))e->fn)(c->r[0], (int32_t)n, src, (const int32_t *)(void *)H(c->r[3]));
+    /* a copy for the compile log (gl_compiled) */
+    const int32_t *lens = c->r[3] ? (const int32_t *)(void *)H(c->r[3]) : NULL;
+    size_t tot = 1;
+    for (uint32_t i = 0; i < n; i++) if (src[i]) tot += lens && lens[i] >= 0 ? (size_t)lens[i] : strlen(src[i]);
+    char *all = tot < (1u << 20) ? malloc(tot) : NULL;
+    if (all) {
+        size_t o = 0;
+        for (uint32_t i = 0; i < n; i++) if (src[i]) {
+            size_t k = lens && lens[i] >= 0 ? (size_t)lens[i] : strlen(src[i]);
+            memcpy(all + o, src[i], k); o += k;
+        }
+        all[o] = 0;
+        shsrc_keep(c->r[0], all);
+    }
 }
 
 static glent g_gl[] = {
