@@ -90,6 +90,11 @@ static char Gimp_name[MAX_IMP][96];
 static uint8_t Gimp_kind[MAX_IMP];
 static void *Gimp_data[MAX_IMP];
 static bool Gused;
+/* Ending a game in this session (Switch Without Closing Husk; tl_a32_end_game): while Gquit is set, a thread at an import leaves
+ * guest code there (the import is not run; its call into the guest returns 0), no call into the guest starts, and every Jit is
+ * asked to stop. Gin_guest counts the calls into guest code under way on all threads. */
+static atomic_int Gquit, Gin_guest;
+bool tl_a32_quitting(void) { return atomic_load_explicit(&Gquit, memory_order_relaxed) != 0; }
 static int nM;
 static bool Gue3;       /* a mapped library is Unreal Engine 3's (its texture handling is in husk-tl-arm32-libc.c) */
 bool tl_a32_ue3(void) { return Gue3; }
@@ -370,6 +375,8 @@ void tl_a32_reset(void)
     Gunk = 0; ITn = 0;
     a32dyn_new_session();   /* no Jit runs the old game's compiled code */
     { void tl_a32_na_reset(void); tl_a32_na_reset(); }
+    atomic_store(&Gquit, 0);   /* the next game may run (tl_a32_end_game) */
+    a32dyn_set_quit(false);
 }
 
 bool tl_a32_is_elf(const uint8_t *f, size_t n)
@@ -2198,6 +2205,7 @@ static bool dyn_svc(uint32_t swi)
 {
     if (swi == SVC_RETURN) return true;
     if (swi & SVC_IMPORT) {
+        if (tl_a32_quitting()) { CPU.r[0] = 0; CPU.r[R_PC] = SENTINEL; return true; }
         do_import((int)(swi & ~SVC_IMPORT));
         return CPU.r[R_PC] == SENTINEL;
     }
@@ -2241,6 +2249,7 @@ static int exec_one(void)
     uint32_t pc = CPU.r[R_PC];
     if (pc == SENTINEL || pc == 0) return 0;
     if (pc >= IMP_BASE && pc < JNI_ENV) {
+        if (tl_a32_quitting()) { CPU.r[0] = 0; CPU.r[R_PC] = SENTINEL; return 0; }
         int idx = (int)((pc - IMP_BASE) / IMP_SLOT);
         do_import(idx);
         return 1;
@@ -2758,15 +2767,18 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
             if (CPU.r[R_PC] == SENTINEL) break;
         }
     }
-    int32_t r = (int32_t)CPU.r[0];
+    int32_t r = tl_a32_quitting() ? 0 : (int32_t)CPU.r[0];
     Glast_r1 = CPU.r[1];
     memcpy(CPU.r, save, sizeof(save)); CPU.cpsr = cpsr;
     memcpy(CPU.d, dsave, sizeof(dsave)); CPU.fpscr = fpscr;
     return r;
 }
 
+void a32x_release_held(void);
 int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 {
+    if (tl_a32_quitting()) return 0;
+    atomic_fetch_add(&Gin_guest, 1);
     a32_trail *T = trail_me();
     if (T) T->guest++;
     int nested = Gdepth++;
@@ -2777,7 +2789,47 @@ int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
     --Gdepth;
     if (lk) pthread_mutex_unlock(&Glk);
     if (T) T->guest--;
+    if (!nested && tl_a32_quitting()) { r = 0; a32x_release_held(); }   /* this thread is out of the ended game for good */
+    atomic_fetch_sub(&Gin_guest, 1);
     return r;
+}
+
+/* Ending the game in this session (Switch Without Closing Husk). Every thread in its code leaves it at its next import or
+ * where the Jit stops it; waits on its conditions and semaphores are woken and long sleeps cut short; a thread leaving gives
+ * back the guest mutexes it holds; its OpenSL players stop calling back. Then no thread is in guest code and every thread the
+ * game started has ended, or, after ms, some have not: false, and the game stays as it is (Close Husk is the way out). The
+ * flag stays set until tl_a32_reset, so nothing (a Java thread of the old app) enters the old code in between. */
+int a32x_threads_alive(void);
+void a32x_quit_wake(void);
+bool tl_a32_end_game(int ms)
+{
+    if (!Gused) return true;
+    atomic_store(&Gquit, 1);
+    a32dyn_set_quit(true);
+    int waited = 0, in = 0, alive = 0;
+    for (;;) {
+        a32x_quit_wake();
+        a32dyn_halt_all();
+        in = atomic_load(&Gin_guest);
+        alive = a32x_threads_alive();
+        if (!in && !alive) break;
+        if (waited >= ms) break;
+        usleep(20000);
+        waited += 20;
+    }
+    if (!in && !alive) {
+        tl_log_line("a32: the game's code has stopped on every thread (%d ms)", waited);
+        return true;
+    }
+    tl_log_line("a32: after %d ms, %d call(s) into the game's code are still under way and %d of its threads have not ended:", waited, in, alive);
+    for (int t = 0; t < nGtrails && t < 64; t++) {
+        a32_trail *T = Gtrails[t];
+        if (!T || !T->guest) continue;
+        unsigned n = __atomic_load_n(&T->n, __ATOMIC_ACQUIRE);
+        tl_log_line("a32:  thread %d: %s; last imports:", t, T->inside ? "blocked inside an import" : "in guest code");
+        stall_trail_print(t, n);
+    }
+    return false;
 }
 
 static void *a32_thread(void *p)
@@ -2811,8 +2863,17 @@ bool tl_a32_init(tl_lib *L)
     return true;
 }
 
+bool tl_dvm_class_live(const dvm_class *c);   /* husk-tl-dvm.c */
 bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
+    /* a Java thread of a game that has ended (nothing stops them) calling one of its natives: that code is gone */
+    if (tl_a32_quitting() || !tl_dvm_class_live(m->cls)) {
+        static atomic_int said;
+        if (!tl_a32_quitting() && atomic_fetch_add(&said, 1) < 4)
+            tl_log_line("a32: %s: a native of a game that has ended, called from one of its Java threads: not run", m->name);
+        ret->j = 0;
+        return true;
+    }
     uint32_t pc = tl_a32_va(fn);
     uint32_t r0 = JNI_ENV;
     uint32_t r1 = (m->flags & 8) ? to_h(m->cls->jc->mirror) : to_h(self);

@@ -2241,6 +2241,14 @@ static bool forget_app_class(tl_jclass *jc, void *user)
     dvm_class *c = dvm_class_of(jc);
     return c && c->dex && !boot_dex(c->dex);
 }
+/* A class of the app now loaded, or of the boot path: false for one of an app dropped since (its natives belong to a game that
+ * has ended). */
+bool tl_dvm_class_live(const dvm_class *c)
+{
+    if (!c || !c->dex || boot_dex(c->dex)) return true;
+    for (int i = g_nboot_dex; i < g_ndex; i++) if (g_dex[i] == c->dex) return true;
+    return false;
+}
 void tl_dvm_drop_app(void)
 {
     if (!g_running || g_nboot_dex < 0) return;
@@ -2253,12 +2261,10 @@ void tl_dvm_drop_app(void)
             } else pp = &(*pp)->next;
         }
     }
-    for (int i = g_nboot_dex; i < g_ndex; i++) {
-        dvm_dex *d = g_dex[i];
-        if (!d) continue;
-        free(d->mcache); free(d->fcache); free(d->tcache); free(d->scache);
-        free((void *)d->b); free(d); g_dex[i] = NULL;
-    }
+    /* The dropped app's dex files are kept, not freed: its Java threads that nothing ends (a sound thread, an ad SDK's pool)
+     * may still be running their bytecode, and freeing it under them crashed Husk. They no longer reach its native code
+     * (tl_dvm_class_live, checked by the 32-bit native bridge). */
+    for (int i = g_nboot_dex; i < g_ndex; i++) g_dex[i] = NULL;
     g_ndex = g_nboot_dex;
     g_app_loader = NULL;
     for (int i = g_nboot_cp; i < g_ncp; i++) free(g_cp[i]);

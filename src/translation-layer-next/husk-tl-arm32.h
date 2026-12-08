@@ -30,6 +30,10 @@ bool tl_a32_is_fn(const void *p);
 uint32_t tl_a32_va(const void *p);
 bool tl_a32_init(tl_lib *L);                             /* DT_INIT / init_array, translated */
 int32_t tl_a32_call(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+/* Ending the game in this session: its code stops on every thread (false: not within ms; the game stays). tl_a32_reset then
+ * lets the next game run. */
+bool tl_a32_end_game(int ms);
+bool tl_a32_quitting(void);
 int32_t tl_a32_jni_onload(tl_lib *L);
 bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params, jvalue *ret);
 bool tl_a32_active(void);                                /* a 32-bit library is loaded this session */

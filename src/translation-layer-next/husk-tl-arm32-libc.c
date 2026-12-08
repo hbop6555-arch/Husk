@@ -1278,11 +1278,23 @@ static void x_strftime(a32dyn_cpu *c, void *d)
     char *p = (char *)H(c->r[0]); const char *f = S(c->r[2]);
     c->r[0] = p && f ? (uint32_t)strftime(p, c->r[1], f, &t) : 0;
 }
-static void x_usleep(a32dyn_cpu *c, void *d) { usleep(c->r[0]); c->r[0] = 0; }
-static void x_sleep(a32dyn_cpu *c, void *d) { c->r[0] = sleep(c->r[0]); }
+/* Sleeps: a long one is slept in slices, so a game being ended (tl_a32_quitting) is not waited for */
+bool tl_a32_quitting(void);
+static void q_sleep_us(uint64_t us)
+{
+    while (us) {
+        uint64_t k = us > 50000 ? 50000 : us;
+        if (us > 50000 && tl_a32_quitting()) return;
+        usleep((useconds_t)k);
+        us -= k;
+    }
+}
+static void x_usleep(a32dyn_cpu *c, void *d) { q_sleep_us(c->r[0]); c->r[0] = 0; }
+static void x_sleep(a32dyn_cpu *c, void *d) { q_sleep_us((uint64_t)c->r[0] * 1000000u); c->r[0] = 0; }
 static void x_nanosleep(a32dyn_cpu *c, void *d)
 {
     struct timespec ts = { (time_t)(int32_t)ld32(c->r[0]), (long)(int32_t)ld32(c->r[0] + 4) };
+    if (ts.tv_sec > 0) { q_sleep_us((uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u); c->r[0] = 0; return; }
     c->r[0] = ret_errno(nanosleep(&ts, NULL));
 }
 
@@ -1292,10 +1304,14 @@ static void x_nanosleep(a32dyn_cpu *c, void *d)
  * 0x80000000 | the index of the host object made for it. */
 #define HOBJ_MAX 65536
 static void *g_hobj[HOBJ_MAX];
+static uint8_t g_hkind[HOBJ_MAX];        /* 1 mutex, 2 condition, 3 semaphore: what a32x_quit_wake wakes */
 static atomic_uint g_nhobj = 1;
 static pthread_mutex_t g_make_lk = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint32_t count; } hsem;
 
+static void *new_mutex(uint32_t word);
+static void *new_cond(uint32_t word);
+static void *new_sem(uint32_t word);
 static void *made(uint32_t va) { uint32_t v = ld32(va); return (v & 0x80000000u) && (v & 0x7fffffffu) < HOBJ_MAX ? g_hobj[v & 0x7fffffffu] : NULL; }
 static void *make(uint32_t va, void *(*ctor)(uint32_t word))
 {
@@ -1309,15 +1325,26 @@ static void *make(uint32_t va, void *(*ctor)(uint32_t word))
         if (i < HOBJ_MAX) {
             o = ctor(ld32(va));
             g_hobj[i] = o;
+            g_hkind[i] = ctor == new_mutex ? 1 : ctor == new_cond ? 2 : ctor == new_sem ? 3 : 0;
             st32(va, 0x80000000u | i);
         } else tl_log_line("a32: more than %d guest mutexes", HOBJ_MAX);
     }
     pthread_mutex_unlock(&g_make_lk);
     return o;
 }
+/* A guest mutex: the host mutex (first, so it is also a pthread_mutex_t *) and which thread holds it how deep. A game being
+ * ended has its threads leave guest code wherever they are, some holding mutexes; each gives back what it holds as it goes
+ * (a32x_release_held), or another thread blocked on one would wait for good. */
+typedef struct { pthread_mutex_t m; _Atomic uint32_t owner; uint32_t depth; } gmutex;
+static _Thread_local uint32_t t_mid;
+static uint32_t my_mid(void) { if (!t_mid) { static atomic_uint n = 1; t_mid = atomic_fetch_add(&n, 1); } return t_mid; }
+static void gm_took(gmutex *g) { uint32_t me = my_mid(); if (atomic_load(&g->owner) == me) g->depth++; else { atomic_store(&g->owner, me); g->depth = 1; } }
+static void gm_gives(gmutex *g) { if (atomic_load(&g->owner) == my_mid() && g->depth && !--g->depth) atomic_store(&g->owner, 0); }
 static void *new_mutex(uint32_t word)
 {
-    pthread_mutex_t *m = calloc(1, sizeof(*m));
+    gmutex *gm = calloc(1, sizeof(*gm));
+    pthread_mutex_t *m = gm ? &gm->m : NULL;
+    if (!m) return NULL;
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a);
     /* bionic's static initializers: 0 normal, 0x4000 recursive, 0x8000 error-checking; pthread_mutex_init passes the type with 0x10000 */
@@ -1346,29 +1373,51 @@ static void x_mutex_init(a32dyn_cpu *c, void *d)
     make(c->r[0], new_mutex);
     c->r[0] = 0;
 }
-static void x_mutex_lock(a32dyn_cpu *c, void *d) { pthread_mutex_t *m = make(c->r[0], new_mutex); c->r[0] = m ? (uint32_t)pthread_mutex_lock(m) : 0; }
-static void x_mutex_unlock(a32dyn_cpu *c, void *d) { pthread_mutex_t *m = make(c->r[0], new_mutex); c->r[0] = m ? (uint32_t)pthread_mutex_unlock(m) : 0; }
+static void x_mutex_lock(a32dyn_cpu *c, void *d)
+{
+    gmutex *g = make(c->r[0], new_mutex);
+    int r = g ? pthread_mutex_lock(&g->m) : 0;
+    if (g && !r) gm_took(g);
+    c->r[0] = (uint32_t)r;
+}
+static void x_mutex_unlock(a32dyn_cpu *c, void *d)
+{
+    gmutex *g = make(c->r[0], new_mutex);
+    if (g) gm_gives(g);
+    c->r[0] = g ? (uint32_t)pthread_mutex_unlock(&g->m) : 0;
+}
 static void x_mutex_trylock(a32dyn_cpu *c, void *d)
 {
-    pthread_mutex_t *m = make(c->r[0], new_mutex);
-    int r = m ? pthread_mutex_trylock(m) : 0;
+    gmutex *g = make(c->r[0], new_mutex);
+    int r = g ? pthread_mutex_trylock(&g->m) : 0;
+    if (g && !r) gm_took(g);
     c->r[0] = r == EBUSY ? 16 : (uint32_t)r;
 }
 static void x_cond_init(a32dyn_cpu *c, void *d) { st32(c->r[0], 0); make(c->r[0], new_cond); c->r[0] = 0; }
 static void x_cond_signal(a32dyn_cpu *c, void *d) { pthread_cond_t *cv = make(c->r[0], new_cond); c->r[0] = cv ? (uint32_t)pthread_cond_signal(cv) : 0; }
 static void x_cond_broadcast(a32dyn_cpu *c, void *d) { pthread_cond_t *cv = make(c->r[0], new_cond); c->r[0] = cv ? (uint32_t)pthread_cond_broadcast(cv) : 0; }
+/* while a thread waits, the mutex is not its own; it is again when the wait ends */
+static uint32_t gm_lend(gmutex *g) { uint32_t dpt = g->depth; if (atomic_load(&g->owner) == my_mid()) { g->depth = 0; atomic_store(&g->owner, 0); } return dpt; }
+static void gm_back(gmutex *g, uint32_t dpt) { atomic_store(&g->owner, my_mid()); g->depth = dpt ? dpt : 1; }
 static void x_cond_wait(a32dyn_cpu *c, void *d)
 {
     pthread_cond_t *cv = make(c->r[0], new_cond);
-    pthread_mutex_t *m = make(c->r[1], new_mutex);
-    c->r[0] = cv && m ? (uint32_t)pthread_cond_wait(cv, m) : 0;
+    gmutex *g = make(c->r[1], new_mutex);
+    if (!cv || !g) { c->r[0] = 0; return; }
+    uint32_t dpt = gm_lend(g);
+    int r = pthread_cond_wait(cv, &g->m);
+    gm_back(g, dpt);
+    c->r[0] = (uint32_t)r;
 }
 static void x_cond_timedwait(a32dyn_cpu *c, void *d)
 {
     pthread_cond_t *cv = make(c->r[0], new_cond);
-    pthread_mutex_t *m = make(c->r[1], new_mutex);
+    gmutex *g = make(c->r[1], new_mutex);
     struct timespec ts = { (time_t)(int32_t)ld32(c->r[2]), (long)(int32_t)ld32(c->r[2] + 4) };
-    int r = cv && m ? pthread_cond_timedwait(cv, m, &ts) : 0;
+    if (!cv || !g) { c->r[0] = 0; return; }
+    uint32_t dpt = gm_lend(g);
+    int r = pthread_cond_timedwait(cv, &g->m, &ts);
+    gm_back(g, dpt);
     c->r[0] = r == ETIMEDOUT ? 110 : (uint32_t)r;
 }
 static void x_sem_init(a32dyn_cpu *c, void *d) { st32(c->r[0], 0); hsem *s = make(c->r[0], new_sem); if (s) s->count = c->r[2]; c->r[0] = 0; }
@@ -1381,7 +1430,12 @@ static void x_sem_post(a32dyn_cpu *c, void *d)
 static void x_sem_wait(a32dyn_cpu *c, void *d)
 {
     hsem *s = make(c->r[0], new_sem);
-    if (s) { pthread_mutex_lock(&s->m); while (!s->count) pthread_cond_wait(&s->cv, &s->m); s->count--; pthread_mutex_unlock(&s->m); }
+    if (s) {
+        pthread_mutex_lock(&s->m);
+        while (!s->count && !tl_a32_quitting()) pthread_cond_wait(&s->cv, &s->m);
+        if (s->count) s->count--;
+        pthread_mutex_unlock(&s->m);
+    }
     c->r[0] = 0;
 }
 static void x_sem_trywait(a32dyn_cpu *c, void *d)
@@ -1494,6 +1548,42 @@ static void x_pthread_exit(a32dyn_cpu *c, void *d)
     if (t_self && t_self < 1024) g_threads[t_self].ret = v;
     c->r[0] = v;
     c->r[15] = tl_a32_sentinel();
+}
+/* ---- ending a game in this session (tl_a32_end_game in husk-tl-arm32.c) */
+/* guest threads not yet ended */
+int a32x_threads_alive(void)
+{
+    int n = 0;
+    pthread_mutex_lock(&g_threads_lk);
+    for (int i = 1; i < 1024; i++) if (g_threads[i].used && !g_threads[i].done) n++;
+    pthread_mutex_unlock(&g_threads_lk);
+    return n;
+}
+/* the calling thread leaves guest code for good: the guest mutexes it holds are given back */
+void a32x_release_held(void)
+{
+    uint32_t me = t_mid, n = atomic_load(&g_nhobj);
+    if (!me) return;
+    for (uint32_t i = 1; i < n && i < HOBJ_MAX; i++) {
+        if (g_hkind[i] != 1 || !g_hobj[i]) continue;
+        gmutex *g = g_hobj[i];
+        if (atomic_load(&g->owner) != me) continue;
+        uint32_t dpt = g->depth ? g->depth : 1;
+        g->depth = 0; atomic_store(&g->owner, 0);
+        while (dpt--) pthread_mutex_unlock(&g->m);
+    }
+}
+static void sl_quit_all(void);
+/* every guest condition and semaphore wakes its waiters (they find the game ending at their next import), OpenSL players stop */
+void a32x_quit_wake(void)
+{
+    uint32_t n = atomic_load(&g_nhobj);
+    for (uint32_t i = 1; i < n && i < HOBJ_MAX; i++) {
+        if (!g_hobj[i]) continue;
+        if (g_hkind[i] == 2) pthread_cond_broadcast((pthread_cond_t *)g_hobj[i]);
+        else if (g_hkind[i] == 3) { hsem *sm = g_hobj[i]; pthread_mutex_lock(&sm->m); pthread_cond_broadcast(&sm->cv); pthread_mutex_unlock(&sm->m); }
+    }
+    sl_quit_all();
 }
 /* pthread_attr_setdetachstate / getdetachstate: kept in the attr's flags word, as bionic does, for pthread_create */
 static void x_attr_setdetach(a32dyn_cpu *c, void *d) { uint32_t f = ld32(c->r[0]); st32(c->r[0], c->r[1] == 1 ? f | 1u : f & ~1u); c->r[0] = 0; }
@@ -2468,6 +2558,22 @@ static void sl_destroy(a32dyn_cpu *c, void *d)
     }
     pthread_mutex_unlock(&g_sl_lk);
     c->r[0] = 0;
+}
+/* a game being ended: no player calls back into it again (its callbacks return at once meanwhile), each one is finished */
+static atomic_int g_sl_quit_done;      /* cleared for the next game (a32x_new_game) */
+static void sl_quit_all(void)
+{
+    atomic_int *const done_p = &g_sl_quit_done;
+    pthread_mutex_lock(&g_sl_lk);
+    for (int k = 0; k < SL_MAXOBJ; k++) if (g_slo[k].used) g_slo[k].quit = true;
+    bool busy = false;
+    for (int k = 0; k < SL_MAXOBJ; k++) if (g_slo[k].used && g_slo[k].in_cb) busy = true;
+    if (!busy && !atomic_exchange(done_p, 1)) {
+        int n = 0;
+        for (int k = 0; k < SL_MAXOBJ; k++) if (g_slo[k].used) { sl_finish(&g_slo[k]); n++; }
+        if (n) tl_log_line("a32: OpenSL ES: the ended game's %d object(s) finished", n);
+    }
+    pthread_mutex_unlock(&g_sl_lk);
 }
 static void sl_get_itf(a32dyn_cpu *c, void *d)   /* Object::GetInterface(self, iid, void *out) */
 {
@@ -4216,7 +4322,7 @@ static void tf_scan_dir(const char *dir, int depth, size_t hits[TF_N])
 static atomic_int g_ue3_fam = -1;
 static char *g_ue3_ext;
 /* a new game in the same session (husk-tl-arm32.c's reset): its data and its strings are its own */
-void a32x_new_game(void) { atomic_store(&g_ue3_fam, -1); g_ue3_ext = NULL; atomic_store(&g_wide_user, false); }
+void a32x_new_game(void) { atomic_store(&g_ue3_fam, -1); g_ue3_ext = NULL; atomic_store(&g_wide_user, false); atomic_store(&g_sl_quit_done, 0); }
 static int ue3_family(void)
 {
     int f = atomic_load(&g_ue3_fam);
