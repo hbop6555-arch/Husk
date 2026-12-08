@@ -2801,7 +2801,21 @@ void a32x_note(int what, uint64_t bytes)
  * On the host every int-class argument goes in x0-x7 (then the stack) and every float in s0-s7, in order, so one
  * prototype calls them all. */
 typedef struct { const char *name, *sig; void *fn; bool missing; } glent;
-static _Thread_local uint32_t t_array_buf, t_elem_buf;
+/* The buffers bound to GL_ARRAY_BUFFER and GL_ELEMENT_ARRAY_BUFFER, as the driver has them now. They were kept per thread from
+ * the game's glBindBuffer, but bindings belong to the context, not the thread: Lockdown hands its one context between threads
+ * (JavaCallback_MakeCurrent / UnmakeCurrent), a deleted buffer unbinds itself, and a vertex array object brings its own index
+ * buffer. A stale answer made a client-side vertex or index pointer an offset into a buffer (or the reverse): garbage triangles
+ * for a frame. The driver keeps this state on the CPU, so asking is cheap. */
+static uint32_t gl_bound(uint32_t pname)
+{
+    static void (*gi)(uint32_t, int32_t *);
+    if (!gi) gi = (void (*)(uint32_t, int32_t *))tl_egl_resolve("glGetIntegerv");
+    int32_t v = 0;
+    if (gi) gi(pname, &v);
+    return (uint32_t)v;
+}
+#define t_array_buf gl_bound(0x8894)   /* GL_ARRAY_BUFFER_BINDING */
+#define t_elem_buf gl_bound(0x8895)    /* GL_ELEMENT_ARRAY_BUFFER_BINDING */
 
 /* glMapBufferOES hands the game a guest block standing for the buffer (the driver's mapping is host memory the guest cannot
  * address) and glUnmapBufferOES uploads it. GL keeps a buffer's contents across a map, and games count on it: Score! maps its
@@ -3031,8 +3045,6 @@ static void gl_at_view(a32dyn_cpu *c, void *data)
 static glent g_bindbuf = { "glBindBuffer", "vii", NULL, false };
 static void gl_bind_buffer(a32dyn_cpu *c, void *data)
 {
-    if (c->r[0] == 0x8892) t_array_buf = c->r[1];
-    else if (c->r[0] == 0x8893) t_elem_buf = c->r[1];
     gl_call(c, data);
 }
 static glent g_shadersrc = { "glShaderSource", "v", NULL, false };
@@ -4647,6 +4659,8 @@ static void gl_compressed_tex(a32dyn_cpu *c, void *data)
         else if (cti) cti(c->r[0], (int32_t)c->r[1], dfmt, w, h, 0, (int32_t)(blocks * bs), buf);
         free(buf);
         a32x_note(A32X_TEXUPLOAD, blocks * bs);
+        void tl_egl_after_upload(void);
+        tl_egl_after_upload();
         return;
     }
     uint8_t *px = src ? malloc((size_t)w * (size_t)h * 4) : NULL;
@@ -4655,6 +4669,8 @@ static void gl_compressed_tex(a32dyn_cpu *c, void *data)
     else if (ti) ti(c->r[0], (int32_t)c->r[1], 0x1908, w, h, 0, 0x1908, 0x1401, px);
     free(px);
     a32x_note(A32X_TEXUPLOAD, (uint64_t)w * (uint64_t)h * 4);
+    void tl_egl_after_upload(void);     /* a loading thread's decoded uploads are flushed too, as gl_call's are */
+    tl_egl_after_upload();
 }
 
 /* ------------------------------------------------------------------ the table */
