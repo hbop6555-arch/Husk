@@ -2875,6 +2875,11 @@ static glent g_gl[] = {
     { "glBlendEquationOES", "vi" }, { "glBlendFuncSeparateOES", "viiii" }, { "glBlendEquationSeparateOES", "vii" },
     { "glDrawTexfOES", "vfffff" }, { "glDrawTexiOES", "viiiii" }, { "glBindVertexArrayOES", "vi" },
     { "glGenVertexArraysOES", "vip" }, { "glDeleteVertexArraysOES", "vip" }, { "glDiscardFramebufferEXT", "viip" },
+    /* occlusion queries and NV's framebuffer blit / multisample: Unreal Engine 3 (Arkham Origins) uses them when the extension
+     * list names them, and ANGLE's does; without these entries eglGetProcAddress gave it NULL */
+    { "glGenQueriesEXT", "vip" }, { "glDeleteQueriesEXT", "vip" }, { "glIsQueryEXT", "bi" }, { "glBeginQueryEXT", "vii" },
+    { "glEndQueryEXT", "vi" }, { "glGetQueryivEXT", "viip" }, { "glGetQueryObjectuivEXT", "viip" }, { "glGetQueryObjectivEXT", "viip" },
+    { "glBlitFramebufferNV", "viiiiiiiiii" }, { "glRenderbufferStorageMultisampleNV", "viiiii" },
     /* GLES 2 */
     { "glAttachShader", "vii" }, { "glBindAttribLocation", "viip" }, { "glBindFramebuffer", "vii" },
     { "glBindRenderbuffer", "vii" }, { "glBlendColor", "vffff" }, { "glBlendEquation", "vi" },
@@ -3444,8 +3449,18 @@ static void x_AAsset_openFileDescriptor(a32dyn_cpu *c, void *d)
 }
 int tl_nwindow_width(void *window);
 int tl_nwindow_height(void *window);
-static void x_ANativeWindow_getWidth(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_width(HP(c->r[0])); }
-static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_height(HP(c->r[0])); }
+bool tl_javaapp_window_area(int *x, int *y, int *w, int *h) __attribute__((weak));
+/* the window's size; a NativeActivity's is the app's area inside the screen's insets (husk-tl-dvm-android.c) */
+static void x_ANativeWindow_getWidth(a32dyn_cpu *c, void *d)
+{
+    int w;
+    c->r[0] = tl_javaapp_window_area && c->r[0] && tl_javaapp_window_area(NULL, NULL, &w, NULL) ? (uint32_t)w : (uint32_t)tl_nwindow_width(HP(c->r[0]));
+}
+static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d)
+{
+    int h;
+    c->r[0] = tl_javaapp_window_area && c->r[0] && tl_javaapp_window_area(NULL, NULL, NULL, &h) ? (uint32_t)h : (uint32_t)tl_nwindow_height(HP(c->r[0]));
+}
 #undef HOSTFN
 #undef HP
 
@@ -4069,7 +4084,17 @@ static bool has_ci(const char *s, size_t n, const char *sub)
     return false;
 }
 /* GL_EXTENSIONS for a UE3 game: the driver's list with every texture family but the game's own taken out. The 2011 engine
- * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. */
+ * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. The 2013 one (Arkham
+ * Origins, ATC) gets the extensions it asks about by name that the driver has, and no others: ANGLE's list is ten times what
+ * a phone of 2013 said, and Origins drew no text at all with it (Lockdown, on its short list, draws its text). */
+static const char *const k_ue3_2013[] = {
+    "GL_ARB_depth_texture", "GL_ARB_occlusion_query2", "GL_EXT_color_buffer_half_float", "GL_EXT_discard_framebuffer",
+    "GL_EXT_occlusion_query_boolean", "GL_EXT_shader_texture_lod", "GL_EXT_texture_filter_anisotropic", "GL_NV_depth_nonlinear",
+    "GL_NV_framebuffer_blit", "GL_NV_framebuffer_multisample", "GL_OES_depth_texture", "GL_OES_mapbuffer", "GL_OES_packed_depth_stencil",
+    "GL_OES_standard_derivatives", "GL_OES_texture_half_float", "GL_OES_vertex_half_float",
+    "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_element_index_uint", "GL_OES_texture_npot", "GL_EXT_texture_format_BGRA8888",
+    "GL_OES_EGL_image",
+};
 static const char *ue3_extensions(const char *host)
 {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
@@ -4086,6 +4111,9 @@ static const char *ue3_extensions(const char *host)
             };
             for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
                 if (ext_word(host, keep[i])) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, keep[i], strlen(keep[i])); }
+        } else if (fam == TF_ATC) {
+            for (size_t i = 0; i < sizeof(k_ue3_2013) / sizeof(k_ue3_2013[0]); i++)
+                if (ext_word(host, k_ue3_2013[i])) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, k_ue3_2013[i], strlen(k_ue3_2013[i])); }
         } else {
             for (const char *p = host; *p; ) {
                 while (*p == ' ') p++;

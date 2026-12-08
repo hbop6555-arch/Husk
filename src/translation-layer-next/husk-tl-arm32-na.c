@@ -62,7 +62,9 @@ static void call_cb(uint32_t cbs, int off, uint32_t act, uint32_t arg)
 
 static atomic_bool started, delivered;
 static uint32_t g_act, g_cbs;   /* the ANativeActivity and its callbacks, once onCreate has run */
-void tl_a32_na_reset(void) { atomic_store(&started, false); atomic_store(&delivered, false); g_act = g_cbs = 0; }   /* tl_a32_reset: the next game's activity starts again */
+__attribute__((weak)) void tl_javaapp_area_window(bool on);                         /* husk-tl-dvm-android.c */
+__attribute__((weak)) bool tl_javaapp_window_area(int *x, int *y, int *w, int *h);
+void tl_a32_na_reset(void) { atomic_store(&started, false); atomic_store(&delivered, false); g_act = g_cbs = 0; if (tl_javaapp_area_window) tl_javaapp_area_window(false); }   /* tl_a32_reset: the next game's activity starts again */
 
 static void after_activity_create(jobj *self, const jvalue *args)
 {
@@ -122,6 +124,11 @@ static void after_activity_resume(jobj *self, const jvalue *args)
         else tl_log_line("na32: window background cleared (the game draws the whole screen)");
     }
     static int queue_token;
+    /* its window is the app's area, the size the display is reported as (husk-tl-dvm-android.c) */
+    if (tl_javaapp_area_window) tl_javaapp_area_window(true);
+    int ax, ay, aw, ah;
+    if (tl_javaapp_window_area && tl_javaapp_window_area(&ax, &ay, &aw, &ah))
+        tl_log_line("na32: the game's window is the app's area, %dx%d at %d,%d (the display it is told about)", aw, ah, ax, ay);
     uint32_t window = tl_a32_intern_host(tl_nwindow_get()), queue = tl_a32_intern_host(&queue_token);
     call_cb(cbs, CB_START, act, 0);
     call_cb(cbs, CB_RESUME, act, 0);

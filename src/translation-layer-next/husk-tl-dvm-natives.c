@@ -2777,8 +2777,68 @@ NAT(GooglePackages_signature)
     return true;
 }
 
+/* Activity.dispatchTouchEvent for HVS's Unreal Engine 3 activity (com.hvs.UE3JavaApp: Batman: Arkham City Lockdown). The engine
+ * reads every touch in Activity.onTouchEvent, which Android calls only when no view took the touch. In the v28 test a view took
+ * them from some point on (the views split the events to a child), and the batcave's buttons and its way out stopped
+ * answering. The game's own views are its GL surface, a keyboard field and a web view, and onTouchEvent ignores touches while
+ * either of those two is open, so here the views get the touch as before and the engine gets it too. The first time a view
+ * takes a touch-down, the view tree is logged, to show which one. */
+static void touch_tree(jobj *v, int depth, char *out, size_t n)
+{
+    if (!v || depth > 6 || strlen(out) + 80 > n) return;
+    jvalue vis = tl_jni_call(v, "getVisibility", "()I", NULL), clk = tl_jni_call(v, "isClickable", "()Z", NULL);
+    if (tl_jni_pending()) { tl_jni_clear(); return; }
+    size_t l = strlen(out);
+    snprintf(out + l, n - l, "%s%s%s%s", l ? " " : "", tl_jni_class_name(v), vis.i ? "(hidden)" : "", clk.z ? "(clickable)" : "");
+    tl_jclass *vg = tl_jni_class("android/view/ViewGroup");
+    if (!vg || !dvm_instance_of(v, vg)) return;
+    int k = tl_jni_call(v, "getChildCount", "()I", NULL).i;
+    if (tl_jni_pending()) { tl_jni_clear(); return; }
+    l = strlen(out); snprintf(out + l, n - l, " [");
+    for (int i = 0; i < k && i < 12; i++) {
+        jvalue ai[1]; ai[0].j = 0; ai[0].i = i;
+        jvalue c = tl_jni_call(v, "getChildAt", "(I)Landroid/view/View;", ai);
+        if (tl_jni_pending()) { tl_jni_clear(); break; }
+        touch_tree((jobj *)c.l, depth + 1, out, n);
+    }
+    l = strlen(out); snprintf(out + l, n - l, " ]");
+}
+NAT(Activity_dispatchTouchEvent)
+{
+    static tl_jclass *hvs;
+    if (!hvs) hvs = tl_jni_class("com/hvs/UE3JavaApp");
+    jobj *ev = (jobj *)a[0].l;
+    if (!self || !ev || !hvs || !dvm_instance_of(self, hvs)) { dvm_fast_path_decline(); return false; }
+    int act = tl_jni_call(ev, "getActionMasked", "()I", NULL).i;
+    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
+    if (act == 0) { tl_jni_call(self, "onUserInteraction", "()V", NULL); if (tl_jni_pending()) tl_jni_clear(); }
+    jvalue win = tl_jni_call(self, "getWindow", "()Landroid/view/Window;", NULL);
+    if (tl_jni_pending()) { tl_jni_clear(); win.l = NULL; }
+    bool took = false;
+    if (win.l) {
+        jvalue e1[1]; e1[0].l = ev;
+        took = tl_jni_call((jobj *)win.l, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z", e1).z;
+        if (tl_jni_pending()) { tl_jni_clear(); took = false; }
+    }
+    static atomic_int said;
+    if (took && act == 0 && atomic_fetch_add(&said, 1) < 2) {
+        jvalue dv = tl_jni_call((jobj *)win.l, "getDecorView", "()Landroid/view/View;", NULL);
+        if (tl_jni_pending()) { tl_jni_clear(); dv.l = NULL; }
+        char tree[1600] = "";
+        touch_tree((jobj *)dv.l, 0, tree, sizeof(tree));
+        tl_log_line("javaapp: a view took a touch before the game's engine (it gets it as well); the views: %s", tree);
+    }
+    jvalue e2[1]; e2[0].l = ev;
+    jvalue r = tl_jni_call(self, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", e2);
+    if (tl_jni_pending()) { tl_jni_clear(); r.z = false; }
+    ret->j = 0; ret->z = took || r.z;
+    return true;
+}
+
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "dispatchTouchEvent") && !strcmp(sig, "(Landroid/view/MotionEvent;)Z"))
+        return Activity_dispatchTouchEvent;
     if (!strcmp(cls, "husk/GooglePackages") && !strcmp(name, "signature") && !strcmp(sig, "()Landroid/content/pm/Signature;"))
         return GooglePackages_signature;
     if (!strcmp(cls, "android/net/ConnectivityManager")) {

@@ -962,6 +962,25 @@ static void app_frame_draw(overlay *o, overlay *up, int vw, int vh)
     draw(0x0005, 0, 4);
     viewport(0, 0, vw, vh);
 }
+/* A 32-bit NativeActivity's window is the app's area (the screen less the window's insets), as on Android, where an old app's
+ * window, its ANativeWindow, its EGL surface and the display it is told about are one size (and letterboxed to 1.86:1 at most).
+ * Husk told such a game the display is the app's area (husk-tl-dvm-natives.c) but gave it a window the whole screen wide, so a
+ * game that sizes things from one and draws to the other stretched its picture: Football Heroes PRO's players, 1500 against
+ * 1748 pixels. Set by husk-tl-arm32-na.c before it hands the game its window. */
+static atomic_bool g_area_window;
+void tl_javaapp_area_window(bool on) { atomic_store(&g_area_window, on); }
+bool tl_javaapp_window_area(int *x, int *y, int *w, int *h)
+{
+    if (!atomic_load(&g_area_window)) return false;
+    int l = A.insets[0], t = A.insets[1], r = A.insets[2], b = A.insets[3];
+    int aw = A.cfg.width - l - r, ah = A.cfg.height - t - b;
+    if (aw <= 0 || ah <= 0 || (aw == A.cfg.width && ah == A.cfg.height)) return false;
+    if (x) *x = l;
+    if (y) *y = t;
+    if (w) *w = aw;
+    if (h) *h = ah;
+    return true;
+}
 /* For EGL: whether this runtime's compositor holds the screen, and an app's own EGL window's frame for it (NULL: no longer shown) */
 bool tl_javaapp_compositing(void) { pthread_mutex_lock(&E2.lk); bool r = E2.ready; pthread_mutex_unlock(&E2.lk); return r; }
 void tl_javaapp_app_pixels(const void *px, int w, int h)
@@ -973,6 +992,7 @@ void tl_javaapp_app_pixels(const void *px, int w, int h)
     if (E2.px) memcpy(E2.px, px, n);
     E2.pw = w; E2.ph = h; E2.tex = 0;
     E2.x = 0; E2.y = 0; E2.w = A.cfg.width; E2.h = A.cfg.height;
+    tl_javaapp_window_area(&E2.x, &E2.y, &E2.w, &E2.h);
     E2.on = true; E2.seq++;
     pthread_mutex_unlock(&E2.lk);
 }
@@ -1021,7 +1041,9 @@ bool tl_javaapp_window_swap(void *surface, int w, int h, int version)
     if (!s) return false;
     s->w = w; s->h = h;
     app_ctx c = { NULL, version, false };
-    return app_swap(s, &c, 0, 0, A.cfg.width, A.cfg.height);
+    int ax = 0, ay = 0, aw = A.cfg.width, ah = A.cfg.height;
+    tl_javaapp_window_area(&ax, &ay, &aw, &ah);
+    return app_swap(s, &c, ax, ay, aw, ah);
 }
 void tl_javaapp_window_forget(void *surface)
 {
@@ -1466,7 +1488,9 @@ void tl_javaapp_stop(void)
 void tl_inq_touch(int phase, int id, float x, float y);   /* husk-tl-bionic-ndk.c */
 void tl_javaapp_touch(int phase, int id, float x, float y)
 {
-    if (phase >= 0 && phase <= 3) tl_inq_touch(phase, id, x, y);   /* a 32-bit NativeActivity's queue (husk-tl-arm32-na.c) */
+    int ax = 0, ay = 0;
+    /* a 32-bit NativeActivity's queue (husk-tl-arm32-na.c), in its window's pixels: the window may sit inside the insets */
+    if (phase >= 0 && phase <= 3) { tl_javaapp_window_area(&ax, &ay, NULL, NULL); tl_inq_touch(phase, id, x - (float)ax, y - (float)ay); }
     union { float f; int32_t i; } fx, fy; fx.f = x; fy.f = y;
     pthread_mutex_lock(&A.q_lock);
     /* A finger that moves again before the app took its last move updates that move, as Android batches moves per frame.

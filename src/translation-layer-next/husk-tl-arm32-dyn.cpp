@@ -224,6 +224,24 @@ struct Env final : A32::UserCallbacks {
 
     void ExceptionRaised(A32::VAddr pc, A32::Exception e) override
     {
+        /* A call through a NULL function pointer (pc in the first page, a return address in lr): the call returns 0 to its
+         * caller instead of stopping the thread for good. On Android the app would crash; here the thread froze, and the
+         * game with it (Football Heroes Online's store: a player sprite's freed animation object, vtable slot 0). */
+        {
+            std::uint32_t lr = jit->Regs()[14];
+            if (pc < 0x1000 && lr >= 0x1000) {
+                static std::atomic<unsigned> n_null{0};
+                unsigned k = n_null.fetch_add(1);
+                if (k < 8 || k % 1000 == 0)
+                    tl_log_line("a32dyn: a call through a NULL function pointer from %#x (lr %#x): it returns 0 to the caller (%u so far)", lr - 4, lr, k + 1);
+                jit->Regs()[0] = 0;
+                std::uint32_t cpsr = jit->Cpsr();
+                if (lr & 1) cpsr |= 1u << 5; else cpsr &= ~(1u << 5);
+                jit->SetCpsr(cpsr);
+                jit->Regs()[15] = lr & ~1u;
+                return;
+            }
+        }
         /* a thread that faults every frame would fill the log: the first 8 in full, then one line per 2000 */
         static std::atomic<unsigned> n_faults{0};
         unsigned n = n_faults.fetch_add(1);
