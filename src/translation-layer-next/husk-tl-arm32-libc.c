@@ -4085,13 +4085,16 @@ static bool has_ci(const char *s, size_t n, const char *sub)
 }
 /* GL_EXTENSIONS for a UE3 game: the driver's list with every texture family but the game's own taken out. The 2011 engine
  * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. The 2013 one (Arkham
- * Origins, ATC) gets the extensions it asks about by name that the driver has, and no others: ANGLE's list is ten times what
- * a phone of 2013 said, and Origins drew no text at all with it (Lockdown, on its short list, draws its text). */
+ * Origins, ATC) gets, of the extensions it asks about by name, those an Adreno phone of 2013 (its target) said and the driver
+ * has: ANGLE's list is ten times that, and Origins drew no text at all with it (Lockdown, on its short list, draws its text).
+ * Left out although ANGLE has them: occlusion queries (on Metal, ANGLE's GPU queries are not to be trusted to answer: see
+ * k_hidden_ext in husk-tl-egl.c; an engine that culls by them can lose whole objects), NV's multisample / blit and half-float
+ * colour buffers (render paths no phone of its day took), desktop ARB/NV depth extensions, and OES_mapbuffer: the engine then
+ * fills its per-frame vertex data (text is the part of a menu rebuilt every frame) with glBufferSubData, as Lockdown does,
+ * not through the buffer shadows glMapBufferOES needs here (the Soccer Superstars lesson: text lost in a copy Husk makes). */
 static const char *const k_ue3_2013[] = {
-    "GL_ARB_depth_texture", "GL_ARB_occlusion_query2", "GL_EXT_color_buffer_half_float", "GL_EXT_discard_framebuffer",
-    "GL_EXT_occlusion_query_boolean", "GL_EXT_shader_texture_lod", "GL_EXT_texture_filter_anisotropic", "GL_NV_depth_nonlinear",
-    "GL_NV_framebuffer_blit", "GL_NV_framebuffer_multisample", "GL_OES_depth_texture", "GL_OES_mapbuffer", "GL_OES_packed_depth_stencil",
-    "GL_OES_standard_derivatives", "GL_OES_texture_half_float", "GL_OES_vertex_half_float",
+    "GL_EXT_discard_framebuffer", "GL_EXT_texture_filter_anisotropic", "GL_OES_depth_texture",
+    "GL_OES_packed_depth_stencil", "GL_OES_standard_derivatives", "GL_OES_texture_half_float", "GL_OES_vertex_half_float",
     "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_element_index_uint", "GL_OES_texture_npot", "GL_EXT_texture_format_BGRA8888",
     "GL_OES_EGL_image",
 };
