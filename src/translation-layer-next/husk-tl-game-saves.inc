@@ -12,6 +12,8 @@
  *     text with every character XORed with 0x11), key "in0yt@n5#f.o71[") with Triniti's layout (the byte length as a last
  *     word). Lines "Cash = ", "Crystal = ", "Voucher = ".
  *   - Sniper 1.3.4 (com.trinitigame.callofminisnipernew): files/Documents/gamedata.xml, <Player TotalCash=".." TotalGod="..">.
+ *   - Dino Hunter 3.2.5 (com.trinitigame.android.callofminidinohunter): files/Documents/gamedata.xml, Base64 XXTEA of XML,
+ *     <gamedata gold=".." crystal=".."> (gs_dino).
  * Each value is raised to the target when it is lower, at every start (so spending is topped up again next time); a value
  * that is higher, or a save the format does not match, is left alone. The first change keeps a copy (<name>.husk-orig).
  * Unity keeps them in Application.persistentDataPath: the external files folder, or the private one; both are looked at.
@@ -301,6 +303,37 @@ static int gs_sniper(const char *path)
     return rc;
 }
 
+/* Call of Mini Dino Hunter: files/Documents/gamedata.xml = Base64 (one line) of XXTEA (Triniti's layout, key
+ * "fuckbreakitandbethesuperman": its first 16 bytes) over UTF-8 XML; no XOR, no hash. The root <gamedata gold=".." crystal="..">
+ * are the balances; crystaltotalgain / crystaltotalconsume and the black/white list flags (online co-op screening) are left alone. */
+static int gs_dino(const char *path)
+{
+    static const char key[] = "fuckbreakitandbethesuperman";
+    size_t n = 0; char *d = gs_read(path, &n);
+    if (!d) return -1;
+    int rc = -3;
+    size_t rn = 0, pn = 0;
+    unsigned char *raw = gs_unb64(d, n, &rn), *plain = raw ? gs_xxtea_dec(raw, rn, key, &pn) : NULL;
+    if (plain && strlen((char *)plain) == pn && strstr((char *)plain, "<gamedata ")) {
+        bool f1 = false, f2 = false;
+        char *a = gs_xml_raise((char *)plain, "gamedata", "gold", GS_CASH, &f1);
+        char *b = gs_xml_raise(a ? a : (char *)plain, "gamedata", "crystal", GS_CRYSTAL, &f2);
+        const char *nt = b ? b : a;
+        rc = f1 || f2 ? 0 : -3;
+        if (nt) {
+            size_t en = 0, on = 0, r2 = 0, p2 = 0;
+            unsigned char *enc = gs_xxtea_enc((const unsigned char *)nt, strlen(nt), key, &en);
+            char *out = enc ? gs_b64enc(enc, en, &on) : NULL;
+            unsigned char *raw2 = out ? gs_unb64(out, on, &r2) : NULL, *back = raw2 ? gs_xxtea_dec(raw2, r2, key, &p2) : NULL;
+            rc = back && p2 == strlen(nt) && !memcmp(back, nt, p2) ? (gs_write(path, out, on) ? 1 : -2) : -4;
+            free(back); free(raw2); free(out); free(enc);
+        }
+        free(b); free(a);
+    }
+    free(plain); free(raw); free(d);
+    return rc;
+}
+
 static const struct {
     const char *pkg, *file, *game;
     int (*topup)(const char *path);
@@ -308,6 +341,7 @@ static const struct {
     { "com.trinitigame.callofminiandroidnew", "CallMini_New.save", "Call of Mini Zombies", gs_comz },
     { "com.trinitigame.android.callofminizombies2", "992bb2814fa9df553f2c3d74fc9d9e8d.bytes", "Call of Mini Zombies 2", gs_comz2 },
     { "com.trinitigame.callofminisnipernew", "Documents/gamedata.xml", "Call of Mini Sniper", gs_sniper },
+    { "com.trinitigame.android.callofminidinohunter", "Documents/gamedata.xml", "Call of Mini Dino Hunter", gs_dino },
 };
 
 void tl_game_saves_prepare(const char *data, const char *ext, const char *pkg)
