@@ -1306,7 +1306,17 @@ static void log_pending_stack(void)
     }
 }
 
+static atomic_bool g_app_main_done;   /* app_main has returned (tl_javaapp_stop waits for it, but not for ever) */
+static atomic_bool g_stop_failed;
+bool tl_javaapp_stop_failed(void) { return atomic_load(&g_stop_failed); }
+static void *app_main_body(void *arg);
 static void *app_main(void *arg)
+{
+    void *r = app_main_body(arg);
+    atomic_store(&g_app_main_done, true);
+    return r;
+}
+static void *app_main_body(void *arg)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
     husk_gc_thread();
@@ -1442,6 +1452,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     { char lib[1100]; snprintf(lib, sizeof(lib), "%s/lib", A.data); mkdir(lib, 0755); tl_ld_apk_libs(stub_lib, lib); }
     { pthread_attr_t rt; pthread_attr_init(&rt); pthread_attr_setstacksize(&rt, 64u << 20); A.gl_thread_started = pthread_create(&A.gl_thread, &rt, gl_main, NULL) == 0; }
     pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
+    atomic_store(&g_app_main_done, false);
     A.app_started = pthread_create(&A.app_thread, &at, app_main, NULL) == 0;
     return A.app_started;
 }
@@ -1449,7 +1460,19 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
 void tl_javaapp_stop(void)
 {
     atomic_store(&A.ended, true);
-    if (A.app_started) { pthread_join(A.app_thread, NULL); A.app_started = false; }
+    /* The app's main thread ends once the looper sees A.ended; one stuck in a wait the ended game would have answered never
+     * does. After 8 s the stop gives up (tl_javaapp_stop_failed): nothing here is reset under it, and Husk is closed instead. */
+    atomic_store(&g_stop_failed, false);
+    if (A.app_started) {
+        int waited = 0;
+        while (!atomic_load(&g_app_main_done) && waited < 8000) { usleep(20000); waited += 20; }
+        if (!atomic_load(&g_app_main_done)) {
+            tl_log_line("javaapp: the app's main thread has not ended after 8 s; it is left as it is (close Husk to start another app)");
+            atomic_store(&g_stop_failed, true);
+            return;
+        }
+        pthread_join(A.app_thread, NULL); A.app_started = false;
+    }
     if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
     { void tl_egl_end_app_contexts(void); tl_egl_end_app_contexts(); }   /* its GPU memory goes with it */
     A.gl_started = false;

@@ -515,7 +515,11 @@ void husk_native_unload(void)
             return;
         }
     }
-    if (A.engine == ENGINE_JAVA) tl_javaapp_stop();
+    if (A.engine == ENGINE_JAVA) {
+        bool tl_javaapp_stop_failed(void);
+        tl_javaapp_stop();
+        if (tl_javaapp_stop_failed()) { tl_log_line("native: the app did not end; close Husk to start another game"); return; }
+    }
     else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
     else if (A.engine == ENGINE_GODOT) tl_godot_stop();
     else if (A.engine == ENGINE_UNITY) tl_unity_stop();
