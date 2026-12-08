@@ -2049,6 +2049,7 @@ static void fz_dump(int round, unsigned long frames, bool heartbeat)
  * rounds are watched too: none for 12 s (it runs every 3 s at most) is reported the same way, unless a no-frame report has
  * already been written for this freeze. */
 unsigned long husk_heartbeat_rounds(void);   /* husk-tl-unity-app.c */
+int tl_audio_players_open(void);             /* husk-tl-dvm-audio.c: MediaPlayers playing (an intro movie's sound) */
 static void *freeze_watch(void *arg)
 {
     (void)arg;
@@ -2068,7 +2069,9 @@ static void *freeze_watch(void *arg)
         if (f != last) { last = f; still = said = 0; if (!hb_still) fz_images_refresh(); continue; }
         if (f < 30) continue;                    /* still loading */
         ++still;
-        if ((still == 10 && said == 0) || (still == 30 && said == 1)) fz_dump(said++, f, false);
+        /* a movie: Husk shows no video picture, so the game draws nothing while its sound plays; a minute before a report */
+        int first = tl_audio_players_open() > 0 ? 60 : 10;
+        if ((still == first && said == 0) || (still == first + 20 && said == 1)) fz_dump(said++, f, false);
     }
     return NULL;
 }

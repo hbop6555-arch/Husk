@@ -452,9 +452,13 @@ NAT(A_voiceRate) { (void)self; (void)ret; pthread_mutex_lock(&M.mu); voice *v = 
 NAT(A_voiceLoop) { (void)self; (void)ret; pthread_mutex_lock(&M.mu); voice *v = V(a[0].i); if (v) v->loops = a[1].i; pthread_mutex_unlock(&M.mu); return true; }
 NAT(A_pauseAll) { (void)self; (void)ret; pthread_mutex_lock(&M.mu); for (int i = 0; i < MAX_VOICES; i++) if (M.v[i].used) M.v[i].paused = a[0].z; if (!a[0].z) pthread_cond_signal(&M.work); pthread_mutex_unlock(&M.mu); return true; }
 
-/* MediaPlayer: a decoder read as it plays */
-NAT(A_decOpen) { (void)self; size_t len = 0; uint8_t *d = copy_bytes(a[0].l, &len); decoder *dc = d ? dec_open(d, len) : NULL; if (d && !dc) free(d); *ret = J((int64_t)(uintptr_t)dc); return true; }
-NAT(A_decOpenFd) { (void)self; size_t len = 0; uint8_t *d = read_fd(a[0].i, a[1].j, a[2].j, &len); decoder *dc = d ? dec_open(d, len) : NULL; if (d && !dc) free(d); *ret = J((int64_t)(uintptr_t)dc); return true; }
+/* MediaPlayer: a decoder read as it plays. How many are open is told to the 32-bit freeze watcher (husk-tl-arm32.c): Husk plays
+ * no video picture, so while a game shows an intro movie only its sound plays and the game draws nothing (Arkham Origins: two
+ * full freeze reports, one per movie). */
+static atomic_int g_mp_open;
+int tl_audio_players_open(void) { return atomic_load(&g_mp_open); }
+NAT(A_decOpen) { (void)self; size_t len = 0; uint8_t *d = copy_bytes(a[0].l, &len); decoder *dc = d ? dec_open(d, len) : NULL; if (d && !dc) free(d); if (dc) atomic_fetch_add(&g_mp_open, 1); *ret = J((int64_t)(uintptr_t)dc); return true; }
+NAT(A_decOpenFd) { (void)self; size_t len = 0; uint8_t *d = read_fd(a[0].i, a[1].j, a[2].j, &len); decoder *dc = d ? dec_open(d, len) : NULL; if (d && !dc) free(d); if (dc) atomic_fetch_add(&g_mp_open, 1); *ret = J((int64_t)(uintptr_t)dc); return true; }
 NAT(A_decInfo)
 {
     (void)self; (void)ret;
@@ -472,7 +476,7 @@ NAT(A_decRead)
     return true;
 }
 NAT(A_decSeek) { (void)self; (void)ret; decoder *d = (decoder *)(uintptr_t)a[0].j; if (d) dec_seek(d, (int64_t)a[1].i * d->rate / 1000); return true; }
-NAT(A_decClose) { (void)self; (void)ret; dec_close((decoder *)(uintptr_t)a[0].j); return true; }
+NAT(A_decClose) { (void)self; (void)ret; if (a[0].j) atomic_fetch_sub(&g_mp_open, 1); dec_close((decoder *)(uintptr_t)a[0].j); return true; }
 
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_audio[] = {
     { "trackOpen", "(II)I", A_trackOpen },
