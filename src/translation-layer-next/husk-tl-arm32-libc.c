@@ -2759,6 +2759,13 @@ static void gl_call(a32dyn_cpu *c, void *data)
         if (!e->fn) { e->missing = true; tl_log_line("a32: %s is not in the GL driver", e->name); }
     }
     if (!e->fn) { c->r[0] = 0; return; }
+    /* Text is mostly single-channel textures (a font page, a glyph cache: alpha, luminance, red). The first few such uploads
+     * and the driver's answer, for a game that shows no text (Arkham Origins). Format is argument 6 of both calls. */
+    bool onech = false;
+    if (e->name[2] == 'T' && (!strcmp(e->name, "glTexImage2D") || !strcmp(e->name, "glTexSubImage2D"))) {
+        uint32_t f = ARG(c, 6);
+        onech = f == 0x1906 || f == 0x1909 || f == 0x190A || f == 0x1903;
+    }
     if (e->name[2] == 'T' && !strcmp(e->name, "glTexImage2D")) a32x_note(A32X_TEXUPLOAD, (uint64_t)ARG(c, 3) * ARG(c, 4) * 4);
     else if (e->name[2] == 'G' && !strcmp(e->name, "glGenTextures")) a32x_note(A32X_TEXGEN, c->r[0]);
     else if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteTextures")) a32x_note(A32X_TEXDEL, c->r[0]);
@@ -2780,6 +2787,16 @@ static void gl_call(a32dyn_cpu *c, void *data)
     }
     uint64_t r = ((glcall_fn)e->fn)(I[0], I[1], I[2], I[3], I[4], I[5], I[6], I[7], I[8], I[9],
                                     Fv[0], Fv[1], Fv[2], Fv[3], Fv[4], Fv[5], Fv[6], Fv[7]);
+    if (onech) {
+        static atomic_int said;
+        if (atomic_fetch_add(&said, 1) < 6) {
+            uint32_t (*geterr)(void) = (uint32_t (*)(void))tl_egl_resolve("glGetError");
+            uint32_t err = geterr ? geterr() : 0;
+            tl_log_line("gl: %s of a one-channel texture: internal format 0x%x, %dx%d, format 0x%x, type 0x%x, data %s -> error 0x%x",
+                        e->name, e->name[5] == 'S' ? 0 : ARG(c, 2), (int32_t)ARG(c, 3 + (e->name[5] == 'S')),
+                        (int32_t)ARG(c, 4 + (e->name[5] == 'S')), ARG(c, 6), ARG(c, 7), ARG(c, 8) ? "given" : "none", err);
+        }
+    }
     switch (e->sig[0]) {
     case 'i': c->r[0] = (uint32_t)r; break;
     case 'b': c->r[0] = (uint32_t)(r & 0xff); break;
