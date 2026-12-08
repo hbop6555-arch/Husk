@@ -852,8 +852,10 @@ NAT(EN_makeCurrent)
     return true;
 }
 /* The frame the app drew on surface s (context c current) goes on screen at x, y, w, h */
+void tl_egl_mark_presenting(void);   /* husk-tl-egl.c: this thread shows frames (its texture uploads need no flush) */
 static bool app_swap(app_surf *s, app_ctx *c, int vx, int vy, int vw, int vh)
 {
+    tl_egl_mark_presenting();
     void (*getIntegerv)(uint32_t, int32_t *) = gl_fn("glGetIntegerv");
     void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
     void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");

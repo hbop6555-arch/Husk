@@ -226,8 +226,36 @@ static EGLBoolean w_eglDestroyContext(EGLDisplay d, EGLContext c)
 }
 PASS_BOOL(eglQuerySurface, (EGLDisplay d, EGLSurface s, EGLint at, EGLint *v), (d, s, at, v))
 PASS_BOOL(eglSurfaceAttrib, (EGLDisplay d, EGLSurface s, EGLint at, EGLint v), (d, s, at, v))
+/* Threads that never present a frame: a game's loading thread, with a context of its own that shares the main one's textures.
+ * On Android a texture upload is copied out at once and the main thread can draw with it; ANGLE queues the upload on the
+ * loading context and runs it when that context is flushed, so the main thread could draw the texture before its pixels
+ * arrived and showed whatever the GPU memory held (Football Heroes Online's player cards: pieces of other pictures, black
+ * blocks; RGRenderer_Android::BeginBackgroundThread makes such a context, and the thread never flushes it). Such a thread's
+ * texture uploads are flushed (tl_egl_after_upload, from the GL bridges), and it finishes its work before it lets its
+ * context go. */
+static _Thread_local bool t_presents;
+bool tl_egl_thread_presents(void) { return t_presents; }
+void tl_egl_mark_presenting(void) { t_presents = true; }       /* frames shown another way (husk-tl-dvm-android.c app_swap) */
+void tl_egl_after_upload(void)
+{
+    if (t_presents) return;
+    static void (*flush)(void);
+    if (!flush) flush = (void (*)(void))tl_egl_resolve("glFlush");
+    if (flush) flush();
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1))
+        tl_log_line("egl: a thread that shows no frames uploads textures (a loading thread): its uploads are flushed for the other contexts");
+}
 static EGLBoolean w_eglMakeCurrent(EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c)
 {
+    if (!t_presents && E.ready) {
+        EGLContext cur = a_eglGetCurrentContext();
+        if (cur && cur != c) {
+            static void (*finish)(void);
+            if (!finish) finish = (void (*)(void))tl_egl_resolve("glFinish");
+            if (finish) finish();
+        }
+    }
     EGLBoolean ok = E.ready ? a_eglMakeCurrent(d, dr, rd, c) : EGL_FALSE;
     static int trace = -1;
     if (trace < 0) trace = getenv("TL_EGL_TRACE") ? 1 : 0;
@@ -498,6 +526,7 @@ void tl_egl_pace_swap(void)
 }
 static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
+    t_presents = true;
     void *pool = objc_autoreleasePoolPush();
     EGLBoolean r = swap_buffers(d, s);
     objc_autoreleasePoolPop(pool);

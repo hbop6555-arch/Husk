@@ -2777,7 +2777,8 @@ NAT(GooglePackages_signature)
     return true;
 }
 
-/* Activity.dispatchTouchEvent for HVS's Unreal Engine 3 activity (com.hvs.UE3JavaApp: Batman: Arkham City Lockdown). The engine
+/* Activity.dispatchTouchEvent. For every activity, Activity.onTouchEvent gets the touch from the corner of the app's content
+ * (see below). For HVS's Unreal Engine 3 activity (com.hvs.UE3JavaApp: Batman: Arkham City Lockdown), also: the engine
  * reads every touch in Activity.onTouchEvent, which Android calls only when no view took the touch. In the v28 test a view took
  * them from some point on (the views split the events to a child), and the batcave's buttons and its way out stopped
  * answering. The game's own views are its GL surface, a keyboard field and a web view, and onTouchEvent ignores touches while
@@ -2808,7 +2809,8 @@ NAT(Activity_dispatchTouchEvent)
     static tl_jclass *hvs;
     if (!hvs) hvs = tl_jni_class("com/hvs/UE3JavaApp");
     jobj *ev = (jobj *)a[0].l;
-    if (!self || !ev || !hvs || !dvm_instance_of(self, hvs)) { dvm_fast_path_decline(); return false; }
+    if (!self || !ev) { dvm_fast_path_decline(); return false; }
+    bool is_hvs = hvs && dvm_instance_of(self, hvs);
     int act = tl_jni_call(ev, "getActionMasked", "()I", NULL).i;
     if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
     if (act == 0) { tl_jni_call(self, "onUserInteraction", "()V", NULL); if (tl_jni_pending()) tl_jni_clear(); }
@@ -2820,6 +2822,8 @@ NAT(Activity_dispatchTouchEvent)
         took = tl_jni_call((jobj *)win.l, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z", e1).z;
         if (tl_jni_pending()) { tl_jni_clear(); took = false; }
     }
+    /* any other activity: as Android, the activity's onTouchEvent only gets what no view took */
+    if (took && !is_hvs) { ret->j = 0; ret->z = true; return true; }
     static atomic_int said;
     if (took && act == 0 && atomic_fetch_add(&said, 1) < 2) {
         jvalue dv = tl_jni_call((jobj *)win.l, "getDecorView", "()Landroid/view/View;", NULL);
@@ -2828,15 +2832,105 @@ NAT(Activity_dispatchTouchEvent)
         touch_tree((jobj *)dv.l, 0, tree, sizeof(tree));
         tl_log_line("javaapp: a view took a touch before the game's engine (it gets it as well); the views: %s", tree);
     }
+    /* Activity.onTouchEvent gets the event in the window's coordinates. On Android an old app's window is the app's area, so
+     * (0,0) is the corner of its content. Here the window is the whole screen and the content sits inside the insets
+     * (124 px from the left on the iPhone 17 Pro), where the game's picture is drawn; the engine reads x in its own 1500 px
+     * surface, so every tap landed 124 px right of the finger (v29 test: the batcave's Select buttons and the way back at
+     * the left edge missed, big buttons still worked). The event is moved to the content's corner for the engine, then back. */
+    int ox = 0, oy = 0;
+    if (win.l) {
+        jvalue id[1]; id[0].j = 0; id[0].i = 0x01020002;                  /* android.R.id.content */
+        jvalue cv = tl_jni_call((jobj *)win.l, "findViewById", "(I)Landroid/view/View;", id);
+        if (tl_jni_pending()) { tl_jni_clear(); cv.l = NULL; }
+        jobj *loc = cv.l ? tl_jni_new_prim_array('I', 2) : NULL;
+        if (loc) {
+            jvalue la[1]; la[0].l = loc;
+            tl_jni_call((jobj *)cv.l, "getLocationInWindow", "([I)V", la);
+            if (tl_jni_pending()) tl_jni_clear();
+            else { const int32_t *p = loc->arr.data; ox = p[0]; oy = p[1]; }
+            tl_jni_unref(loc);
+        }
+    }
+    if (ox || oy) {
+        static atomic_int said_off;
+        if (!atomic_exchange(&said_off, 1))
+            tl_log_line("javaapp: the game's content starts at %d,%d in the window: its touches are given from there, as in an Android window", ox, oy);
+        jvalue o[2] = { F((float)-ox), F((float)-oy) };
+        tl_jni_call(ev, "offsetLocation", "(FF)V", o);
+        if (tl_jni_pending()) { tl_jni_clear(); ox = oy = 0; }
+    }
     jvalue e2[1]; e2[0].l = ev;
     jvalue r = tl_jni_call(self, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", e2);
     if (tl_jni_pending()) { tl_jni_clear(); r.z = false; }
+    if (ox || oy) {
+        jvalue o[2] = { F((float)ox), F((float)oy) };
+        tl_jni_call(ev, "offsetLocation", "(FF)V", o);
+        if (tl_jni_pending()) tl_jni_clear();
+    }
     ret->j = 0; ret->z = took || r.z;
+    return true;
+}
+
+/* Batman: Arkham City Lockdown's batsuits, all given offline. The Google Play store is gone; the game's package (husk v2 xapk)
+ * already turns a Purchase into vPushContentPurchased(sku). The suits' product ids are in the expansion file's packages
+ * (com.wb.ArkhamCity.<suit>; the game lower-cases them before a purchase, and the engine took "com.wb.arkhamcity.batman1970"
+ * in the v29 test). The game asks Google to restore its purchases at every start: that answer, and any one Purchase, now
+ * hand the engine every suit. WayneBucks (a currency) are left alone. */
+static const char *const k_lockdown_suits[] = {
+    "batman", "batman1970", "batmanyearone", "batmanearthone", "batmandarkknight", "batmanbeyond", "batmaninc", "brucewayne",
+    "animatedbatmanskin1",
+};
+static void lockdown_give_suits(jobj *app, const char *why)
+{
+    tl_jclass *hvs = tl_jni_class("com/hvs/UE3JavaApp");
+    if (!app || !hvs || !dvm_instance_of(app, hvs)) return;
+    int n = 0;
+    for (size_t i = 0; i < sizeof(k_lockdown_suits) / sizeof(k_lockdown_suits[0]); i++) {
+        char sku[96];
+        snprintf(sku, sizeof(sku), "com.wb.arkhamcity.%s", k_lockdown_suits[i]);
+        jvalue a3[3];
+        a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
+        a3[1].j = 0; a3[1].i = 1;
+        a3[2].j = 0; a3[2].l = tl_jni_new_string(sku);
+        tl_jni_call(app, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
+        if (tl_jni_pending()) { tl_jni_clear(); break; }
+        n++;
+    }
+    tl_log_line("javaapp: Lockdown: %d batsuits given to the game (%s)", n, why);
+}
+/* com.wb.goog.ArkhamCity.UE3JavaApp_GooglePlay$3.run: the restore, posted to the main thread, which would ask Google Play */
+NAT(Lockdown_restore_run)
+{
+    (void)a; (void)ret;
+    jvalue outer = tl_jni_get_field(self, "this$0", "Lcom/wb/goog/ArkhamCity/UE3JavaApp_GooglePlay;");
+    if (tl_jni_pending()) { tl_jni_clear(); outer.l = NULL; }
+    if (!outer.l) { dvm_fast_path_decline(); return false; }
+    lockdown_give_suits((jobj *)outer.l, "the game's restore of its purchases");
+    return true;
+}
+/* com.hvs.UE3JavaApp.vPushContentPurchased(sku): the bought item, then, for a suit, every suit */
+NAT(Lockdown_push_purchased)
+{
+    jobj *skuo = (jobj *)a[0].l;
+    const char *sku = skuo ? tl_jni_string(skuo) : NULL;
+    if (!self || !sku || !strstr(sku, "arkhamcity.") || strstr(sku, "waynebucks")) { dvm_fast_path_decline(); return false; }
+    jvalue a3[3];
+    a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
+    a3[1].j = 0; a3[1].i = 1;
+    a3[2].j = 0; a3[2].l = skuo;
+    tl_jni_call(self, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
+    if (tl_jni_pending()) tl_jni_clear();
+    lockdown_give_suits(self, sku);
+    ret->j = 0;
     return true;
 }
 
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
+    if (!strcmp(cls, "com/wb/goog/ArkhamCity/UE3JavaApp_GooglePlay$3") && !strcmp(name, "run") && !strcmp(sig, "()V"))
+        return Lockdown_restore_run;
+    if (!strcmp(cls, "com/hvs/UE3JavaApp") && !strcmp(name, "vPushContentPurchased") && !strcmp(sig, "(Ljava/lang/String;)V"))
+        return Lockdown_push_purchased;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "dispatchTouchEvent") && !strcmp(sig, "(Landroid/view/MotionEvent;)Z"))
         return Activity_dispatchTouchEvent;
     if (!strcmp(cls, "husk/GooglePackages") && !strcmp(name, "signature") && !strcmp(sig, "()Landroid/content/pm/Signature;"))
