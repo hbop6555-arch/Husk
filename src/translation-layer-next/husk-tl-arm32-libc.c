@@ -2759,6 +2759,13 @@ static void gl_call(a32dyn_cpu *c, void *data)
         if (!e->fn) { e->missing = true; tl_log_line("a32: %s is not in the GL driver", e->name); }
     }
     if (!e->fn) { c->r[0] = 0; return; }
+    /* Text is mostly single-channel textures (a font page, a glyph cache: alpha, luminance, red). The first few such uploads
+     * and the driver's answer, for a game that shows no text (Arkham Origins). Format is argument 6 of both calls. */
+    bool onech = false;
+    if (e->name[2] == 'T' && (!strcmp(e->name, "glTexImage2D") || !strcmp(e->name, "glTexSubImage2D"))) {
+        uint32_t f = ARG(c, 6);
+        onech = f == 0x1906 || f == 0x1909 || f == 0x190A || f == 0x1903;
+    }
     if (e->name[2] == 'T' && !strcmp(e->name, "glTexImage2D")) a32x_note(A32X_TEXUPLOAD, (uint64_t)ARG(c, 3) * ARG(c, 4) * 4);
     else if (e->name[2] == 'G' && !strcmp(e->name, "glGenTextures")) a32x_note(A32X_TEXGEN, c->r[0]);
     else if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteTextures")) a32x_note(A32X_TEXDEL, c->r[0]);
@@ -2780,6 +2787,16 @@ static void gl_call(a32dyn_cpu *c, void *data)
     }
     uint64_t r = ((glcall_fn)e->fn)(I[0], I[1], I[2], I[3], I[4], I[5], I[6], I[7], I[8], I[9],
                                     Fv[0], Fv[1], Fv[2], Fv[3], Fv[4], Fv[5], Fv[6], Fv[7]);
+    if (onech) {
+        static atomic_int said;
+        if (atomic_fetch_add(&said, 1) < 6) {
+            uint32_t (*geterr)(void) = (uint32_t (*)(void))tl_egl_resolve("glGetError");
+            uint32_t err = geterr ? geterr() : 0;
+            tl_log_line("gl: %s of a one-channel texture: internal format 0x%x, %dx%d, format 0x%x, type 0x%x, data %s -> error 0x%x",
+                        e->name, e->name[5] == 'S' ? 0 : ARG(c, 2), (int32_t)ARG(c, 3 + (e->name[5] == 'S')),
+                        (int32_t)ARG(c, 4 + (e->name[5] == 'S')), ARG(c, 6), ARG(c, 7), ARG(c, 8) ? "given" : "none", err);
+        }
+    }
     switch (e->sig[0]) {
     case 'i': c->r[0] = (uint32_t)r; break;
     case 'b': c->r[0] = (uint32_t)(r & 0xff); break;
@@ -2858,6 +2875,11 @@ static glent g_gl[] = {
     { "glBlendEquationOES", "vi" }, { "glBlendFuncSeparateOES", "viiii" }, { "glBlendEquationSeparateOES", "vii" },
     { "glDrawTexfOES", "vfffff" }, { "glDrawTexiOES", "viiiii" }, { "glBindVertexArrayOES", "vi" },
     { "glGenVertexArraysOES", "vip" }, { "glDeleteVertexArraysOES", "vip" }, { "glDiscardFramebufferEXT", "viip" },
+    /* occlusion queries and NV's framebuffer blit / multisample: Unreal Engine 3 (Arkham Origins) uses them when the extension
+     * list names them, and ANGLE's does; without these entries eglGetProcAddress gave it NULL */
+    { "glGenQueriesEXT", "vip" }, { "glDeleteQueriesEXT", "vip" }, { "glIsQueryEXT", "bi" }, { "glBeginQueryEXT", "vii" },
+    { "glEndQueryEXT", "vi" }, { "glGetQueryivEXT", "viip" }, { "glGetQueryObjectuivEXT", "viip" }, { "glGetQueryObjectivEXT", "viip" },
+    { "glBlitFramebufferNV", "viiiiiiiiii" }, { "glRenderbufferStorageMultisampleNV", "viiiii" },
     /* GLES 2 */
     { "glAttachShader", "vii" }, { "glBindAttribLocation", "viip" }, { "glBindFramebuffer", "vii" },
     { "glBindRenderbuffer", "vii" }, { "glBlendColor", "vffff" }, { "glBlendEquation", "vi" },
@@ -3427,8 +3449,18 @@ static void x_AAsset_openFileDescriptor(a32dyn_cpu *c, void *d)
 }
 int tl_nwindow_width(void *window);
 int tl_nwindow_height(void *window);
-static void x_ANativeWindow_getWidth(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_width(HP(c->r[0])); }
-static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)tl_nwindow_height(HP(c->r[0])); }
+bool tl_javaapp_window_area(int *x, int *y, int *w, int *h) __attribute__((weak));
+/* the window's size; a NativeActivity's is the app's area inside the screen's insets (husk-tl-dvm-android.c) */
+static void x_ANativeWindow_getWidth(a32dyn_cpu *c, void *d)
+{
+    int w;
+    c->r[0] = tl_javaapp_window_area && c->r[0] && tl_javaapp_window_area(NULL, NULL, &w, NULL) ? (uint32_t)w : (uint32_t)tl_nwindow_width(HP(c->r[0]));
+}
+static void x_ANativeWindow_getHeight(a32dyn_cpu *c, void *d)
+{
+    int h;
+    c->r[0] = tl_javaapp_window_area && c->r[0] && tl_javaapp_window_area(NULL, NULL, NULL, &h) ? (uint32_t)h : (uint32_t)tl_nwindow_height(HP(c->r[0]));
+}
 #undef HOSTFN
 #undef HP
 
@@ -4052,7 +4084,20 @@ static bool has_ci(const char *s, size_t n, const char *sub)
     return false;
 }
 /* GL_EXTENSIONS for a UE3 game: the driver's list with every texture family but the game's own taken out. The 2011 engine
- * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. */
+ * (Lockdown) gets a short list of what a phone of its time had, which is all it was ever run against. The 2013 one (Arkham
+ * Origins, ATC) gets, of the extensions it asks about by name, those an Adreno phone of 2013 (its target) said and the driver
+ * has: ANGLE's list is ten times that, and Origins drew no text at all with it (Lockdown, on its short list, draws its text).
+ * Left out although ANGLE has them: occlusion queries (on Metal, ANGLE's GPU queries are not to be trusted to answer: see
+ * k_hidden_ext in husk-tl-egl.c; an engine that culls by them can lose whole objects), NV's multisample / blit and half-float
+ * colour buffers (render paths no phone of its day took), desktop ARB/NV depth extensions, and OES_mapbuffer: the engine then
+ * fills its per-frame vertex data (text is the part of a menu rebuilt every frame) with glBufferSubData, as Lockdown does,
+ * not through the buffer shadows glMapBufferOES needs here (the Soccer Superstars lesson: text lost in a copy Husk makes). */
+static const char *const k_ue3_2013[] = {
+    "GL_EXT_discard_framebuffer", "GL_EXT_texture_filter_anisotropic", "GL_OES_depth_texture",
+    "GL_OES_packed_depth_stencil", "GL_OES_standard_derivatives", "GL_OES_texture_half_float", "GL_OES_vertex_half_float",
+    "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_element_index_uint", "GL_OES_texture_npot", "GL_EXT_texture_format_BGRA8888",
+    "GL_OES_EGL_image",
+};
 static const char *ue3_extensions(const char *host)
 {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
@@ -4069,6 +4114,9 @@ static const char *ue3_extensions(const char *host)
             };
             for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++)
                 if (ext_word(host, keep[i])) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, keep[i], strlen(keep[i])); }
+        } else if (fam == TF_ATC) {
+            for (size_t i = 0; i < sizeof(k_ue3_2013) / sizeof(k_ue3_2013[0]); i++)
+                if (ext_word(host, k_ue3_2013[i])) { if (o.n) sb_put(&o, " ", 1); sb_put(&o, k_ue3_2013[i], strlen(k_ue3_2013[i])); }
         } else {
             for (const char *p = host; *p; ) {
                 while (*p == ' ') p++;

@@ -557,6 +557,18 @@ static int b_getnameinfo(const void *g, socklen_t glen, char *host, socklen_t ho
     if (flags & 4) f |= NI_NOFQDN;
     if (flags & 8) f |= NI_NAMEREQD;
     if (flags & 16) f |= NI_DGRAM;
+    /* A link-local address (fe80::/10, 169.254/16) has no name anywhere, but iOS asks multicast DNS on the address's own
+     * interface, and on some (nan0, Wi-Fi Aware) nobody answers: ten seconds each. Both Batman games list every address's
+     * name at start and on every resume, so they stood still that long. Android answers at once: no name. */
+    bool linklocal = false;
+    if (s.ss_family == AF_INET6) { const uint8_t *a = ((struct sockaddr_in6 *)&s)->sin6_addr.s6_addr; linklocal = a[0] == 0xfe && (a[1] & 0xc0) == 0x80; }
+    else if (s.ss_family == AF_INET) { const uint8_t *a = (const uint8_t *)&((struct sockaddr_in *)&s)->sin_addr; linklocal = a[0] == 169 && a[1] == 254; }
+    if (linklocal && host && hostlen && !(f & NI_NUMERICHOST)) {
+        static volatile int said;
+        if (!__sync_lock_test_and_set(&said, 1)) tl_log_line("net: a link-local address's name is not looked up (none exists; iOS can wait 10 s for it)");
+        if (f & NI_NAMEREQD) return EAI_NONAME;
+        f |= NI_NUMERICHOST;
+    }
     return getnameinfo((struct sockaddr *)&s, n, host, hostlen, serv, servlen, f);
 }
 

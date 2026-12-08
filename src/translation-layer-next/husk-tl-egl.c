@@ -202,6 +202,7 @@ __attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
 __attribute__((weak)) bool tl_javaapp_native_swap(void *surface);
 __attribute__((weak)) void *tl_javaapp_share_context(void *dpy);
 __attribute__((weak)) bool tl_javaapp_window_swap(void *surface, int w, int h, int version);
+__attribute__((weak)) bool tl_javaapp_window_area(int *x, int *y, int *w, int *h);
 __attribute__((weak)) void tl_javaapp_window_forget(void *surface);
 /* Contexts the app made from its own code that share the compositor's objects (see w_eglCreateContext): a composited window's
  * frame goes to the compositor as a texture copied on the GPU, not read back into memory and uploaded again. */
@@ -360,6 +361,8 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay d, EGLConfig cfg, void *wi
     }
     if (tl_javaapp_compositing && tl_javaapp_compositing()) {
         EGLint pb[] = { EGL_WIDTH, tl_nwindow_width(win), EGL_HEIGHT, tl_nwindow_height(win), EGL_NONE };
+        int aw, ah;     /* a 32-bit NativeActivity's window: the app's area (husk-tl-dvm-android.c) */
+        if (tl_javaapp_window_area && tl_javaapp_window_area(NULL, NULL, &aw, &ah)) { pb[1] = aw; pb[3] = ah; }
         EGLSurface s = a_eglCreatePbufferSurface(d, cfg, pb);
         if (s) {
             pthread_mutex_lock(&g_tex_lock);

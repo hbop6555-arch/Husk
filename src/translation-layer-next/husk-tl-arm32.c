@@ -834,7 +834,11 @@ static uint32_t wrap_egl(const char *name, uint32_t r0, uint32_t r1, uint32_t r2
         /* a guest-callable import slot for the name (the GL bridge's), not a host pointer the guest can't run */
         const char *n = (const char *)host(r0);
         void *xd = NULL;
-        if (!n || (!a32x_find(n, &xd) && strncmp(n, "egl", 3))) return 0;
+        if (!n || (!a32x_find(n, &xd) && strncmp(n, "egl", 3))) {
+            static atomic_int missed;
+            if (n && atomic_fetch_add(&missed, 1) < 24) tl_log_line("a32: eglGetProcAddress(\"%.60s\"): not in the 32-bit GL table; the game gets NULL", n);
+            return 0;
+        }
         return (uint32_t)(uintptr_t)resolve_imp(n);
     }
     static int said;
