@@ -742,6 +742,7 @@ typedef struct app_surf { EGLSurface pb; int w, h; uint32_t tex[2]; int tw[2], t
 static app_surf *g_app_surfs;
 static pthread_mutex_t g_app_surfs_lk = PTHREAD_MUTEX_INITIALIZER;
 static __thread void *t_app_ctx;
+void tl_egl_pace_swap(void);          /* husk-tl-egl.c: at most 60 swaps a second per thread */
 static struct {
     pthread_mutex_t lk;
     pthread_cond_t cv;
@@ -913,6 +914,7 @@ NAT(EN_swap)
     if (!s || !c) return true;
     s->rx = a[2].i; s->ry = a[3].i; s->rw = a[4].i; s->rh = a[5].i; s->placed = true;
     ret->z = app_swap(s, c, a[2].i, a[3].i, a[4].i, a[5].i);
+    tl_egl_pace_swap();
     return true;
 }
 /* the GL thread Husk drives GLSurfaceView from: there EGL10 answers for the context it made */
@@ -996,6 +998,38 @@ bool tl_javaapp_native_swap(void *surface)
     if (atomic_fetch_add(&said, 1) == 0)
         tl_log_line("egl: the app swaps its EGL10 surface (%dx%d) from its own code: the frames go on screen at %d,%d %dx%d", s->w, s->h, x, y, w, h);
     return app_swap(s, c, x, y, w, h);
+}
+/* For EGL: the compositor's context, for an app's own context to share (NULL: none on this display) */
+void *tl_javaapp_share_context(void *dpy)
+{
+    pthread_mutex_lock(&E2.lk);
+    void *r = E2.ready && E2.dpy == dpy ? E2.ui : NULL;
+    pthread_mutex_unlock(&E2.lk);
+    return r;
+}
+/* For EGL: a composited window's frame, drawn in a context sharing the compositor's (version: its ES version), handed over as a
+ * texture copied on the GPU, the whole window; false when it could not be (EGL then reads the frame back as before). */
+static app_surf *g_win_surfs;         /* guarded by g_app_surfs_lk; not in g_app_surfs, which are EGL10's */
+bool tl_javaapp_window_swap(void *surface, int w, int h, int version)
+{
+    if (!surface || w <= 0 || h <= 0) return false;
+    app_surf *s = NULL;
+    pthread_mutex_lock(&g_app_surfs_lk);
+    for (app_surf *p = g_win_surfs; p; p = p->next) if (p->pb == surface) { s = p; break; }
+    if (!s && (s = calloc(1, sizeof(*s)))) { s->pb = surface; s->next = g_win_surfs; g_win_surfs = s; }
+    pthread_mutex_unlock(&g_app_surfs_lk);
+    if (!s) return false;
+    s->w = w; s->h = h;
+    app_ctx c = { NULL, version, false };
+    return app_swap(s, &c, 0, 0, A.cfg.width, A.cfg.height);
+}
+void tl_javaapp_window_forget(void *surface)
+{
+    app_surf *gone = NULL;
+    pthread_mutex_lock(&g_app_surfs_lk);
+    for (app_surf **pp = &g_win_surfs; *pp; pp = &(*pp)->next) if ((*pp)->pb == surface) { gone = *pp; *pp = gone->next; break; }
+    pthread_mutex_unlock(&g_app_surfs_lk);
+    if (gone) { free(gone->px); free(gone); }      /* its two textures stay with the share group: a few per window, ever */
 }
 static uint64_t app_frame_seq(void) { pthread_mutex_lock(&E2.lk); uint64_t q = E2.seq; pthread_mutex_unlock(&E2.lk); return q; }
 static bool app_frame_on(void) { pthread_mutex_lock(&E2.lk); bool q = E2.on; pthread_mutex_unlock(&E2.lk); return q; }

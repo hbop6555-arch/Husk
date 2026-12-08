@@ -1510,7 +1510,25 @@ static void x_attr_getstacksize(a32dyn_cpu *c, void *d)
 }
 static void x_gettid(a32dyn_cpu *c, void *d) { uint64_t t = 0; pthread_threadid_np(NULL, &t); c->r[0] = (uint32_t)t; }
 static void x_getpid(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)getpid(); }
-static void x_sched_yield(a32dyn_cpu *c, void *d) { sched_yield(); c->r[0] = 0; }
+/* A thread that yields thousands of times a second, with nothing in between, is waiting in a spin loop: Unreal Engine 3's render
+ * thread waits for the game thread that way (Lockdown: 55 million sched_yield and gettimeofday calls in 5 s), and keeps a whole
+ * core busy, the phone hot, for nothing. After 200 yields each within 1 ms of the last, each yield sleeps 0.2 ms instead (0.5 ms
+ * after 5000): the wait ends at most that much later than it would have, and the core rests. */
+static void x_sched_yield(a32dyn_cpu *c, void *d)
+{
+    static _Thread_local int64_t last; static _Thread_local uint32_t streak;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    streak = now - last < 1000000 ? streak + 1 : 0;
+    if (streak > 200) {
+        struct timespec sl = { 0, streak > 5000 ? 500000 : 200000 };
+        nanosleep(&sl, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    } else sched_yield();
+    last = now;
+    c->r[0] = 0;
+}
 static void x_ok(a32dyn_cpu *c, void *d) { c->r[0] = 0; }
 
 /* ------------------------------------------------------------------ setjmp / longjmp */
@@ -3145,9 +3163,11 @@ static void x_sem_timedwait(a32dyn_cpu *c, void *d)
     c->r[0] = 0;
 }
 /* getaddrinfo, IPv4 answers in bionic's 32-bit addrinfo (flags family socktype protocol addrlen canonname addr next) */
+bool tl_net_blocked_host(const char *host);     /* husk-tl-bionic-net.c */
 static void x_getaddrinfo(a32dyn_cpu *c, void *d)
 {
     const char *node = S(c->r[0]), *serv = S(c->r[1]);
+    if (tl_net_blocked_host(node)) { c->r[0] = (uint32_t)-2; return; }       /* EAI_NONAME, at once */
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;

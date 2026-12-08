@@ -197,7 +197,32 @@ static EGLBoolean w_eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint at, EGL
     if (trace) tl_log_line("egl: eglGetConfigAttrib(%p, %#x) -> %s %d", c, at, ok ? "true" : "false", v ? *v : -1);
     return ok;
 }
-PASS_BOOL(eglDestroyContext, (EGLDisplay d, EGLContext c), (d, c))
+__attribute__((weak)) bool tl_javaapp_compositing(void);
+__attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
+__attribute__((weak)) bool tl_javaapp_native_swap(void *surface);
+__attribute__((weak)) void *tl_javaapp_share_context(void *dpy);
+__attribute__((weak)) bool tl_javaapp_window_swap(void *surface, int w, int h, int version);
+__attribute__((weak)) void tl_javaapp_window_forget(void *surface);
+/* Contexts the app made from its own code that share the compositor's objects (see w_eglCreateContext): a composited window's
+ * frame goes to the compositor as a texture copied on the GPU, not read back into memory and uploaded again. */
+#define MAX_SHARED_CTX 16
+static pthread_mutex_t g_shared_lk = PTHREAD_MUTEX_INITIALIZER;
+static struct { EGLContext c; int version; } g_shared_ctx[MAX_SHARED_CTX];
+static int shared_ctx_version(EGLContext c)
+{
+    int v = 0;
+    pthread_mutex_lock(&g_shared_lk);
+    for (int i = 0; i < MAX_SHARED_CTX && c; i++) if (g_shared_ctx[i].c == c) v = g_shared_ctx[i].version;
+    pthread_mutex_unlock(&g_shared_lk);
+    return v;
+}
+static EGLBoolean w_eglDestroyContext(EGLDisplay d, EGLContext c)
+{
+    pthread_mutex_lock(&g_shared_lk);
+    for (int i = 0; i < MAX_SHARED_CTX && c; i++) if (g_shared_ctx[i].c == c) g_shared_ctx[i].c = NULL;
+    pthread_mutex_unlock(&g_shared_lk);
+    return a_eglDestroyContext(d, c);
+}
 PASS_BOOL(eglQuerySurface, (EGLDisplay d, EGLSurface s, EGLint at, EGLint *v), (d, s, at, v))
 PASS_BOOL(eglSurfaceAttrib, (EGLDisplay d, EGLSurface s, EGLint at, EGLint v), (d, s, at, v))
 static EGLBoolean w_eglMakeCurrent(EGLDisplay d, EGLSurface dr, EGLSurface rd, EGLContext c)
@@ -235,7 +260,25 @@ static EGLContext w_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share
         patched[n] = EGL_NONE;
         at = patched;
     }
-    EGLContext ctx = a_eglCreateContext(d, cfg_real(c), share, at);
+    EGLContext ctx = NULL;
+    /* Under the Java runtime's compositor a window is a pbuffer whose frames the compositor shows (w_eglCreateWindowSurface).
+     * A context that shares the compositor's objects hands each frame over as a texture copied on the GPU; one that does not
+     * has it read back (5.6 MB a frame on an iPhone screen, and a stall each time) and uploaded again. ANGLE refuses some
+     * pairs: then the context is made as asked, and frames are read back as before. */
+    if (!share && tl_javaapp_share_context && tl_javaapp_compositing && tl_javaapp_compositing()) {
+        EGLContext ui = tl_javaapp_share_context(d);
+        if (ui && (ctx = a_eglCreateContext(d, cfg_real(c), ui, at))) {
+            int v = 1;
+            for (int i = 0; at && at[i] != EGL_NONE && i < 36; i += 2) if (at[i] == 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */) v = at[i + 1];
+            bool kept = false;
+            pthread_mutex_lock(&g_shared_lk);
+            for (int i = 0; i < MAX_SHARED_CTX && !kept; i++) if (!g_shared_ctx[i].c) { g_shared_ctx[i].c = ctx; g_shared_ctx[i].version = v; kept = true; }
+            pthread_mutex_unlock(&g_shared_lk);
+            static atomic_int said;
+            if (atomic_fetch_add(&said, 1) == 0) tl_log_line("egl: the app's ES %d context shares the compositor's: its window's frames go over on the GPU", v);
+        }
+    }
+    if (!ctx) ctx = a_eglCreateContext(d, cfg_real(c), share, at);
     static int trace = -1;
     if (trace < 0) trace = getenv("TL_EGL_TRACE") ? 1 : 0;
     if (trace || !ctx) {
@@ -270,9 +313,6 @@ static void *tex_window_of(EGLSurface s)
 /* The Java runtime's compositor (husk-tl-dvm-android.c), where it is linked: it holds the screen's surface, so an app that makes
  * an EGL window of its own (SDL, Unity on a SurfaceView) draws off screen and each swap hands the frame to it, to be put on the
  * screen under the app's views. Two window surfaces on one layer is what a phone refuses (EGL_BAD_ALLOC). */
-__attribute__((weak)) bool tl_javaapp_compositing(void);
-__attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
-__attribute__((weak)) bool tl_javaapp_native_swap(void *surface);
 #define MAX_COMP_SURFACES 8
 static EGLSurface g_comp_surf[MAX_COMP_SURFACES];
 static bool comp_surface(EGLSurface s)
@@ -356,6 +396,7 @@ static EGLBoolean w_eglDestroySurface(EGLDisplay d, EGLSurface s)
     for (int i = 0; i < MAX_COMP_SURFACES && s; i++) if (g_comp_surf[i] == s) { g_comp_surf[i] = NULL; comp = true; }
     pthread_mutex_unlock(&g_tex_lock);
     if (comp && tl_javaapp_app_pixels) tl_javaapp_app_pixels(NULL, 0, 0);
+    if (comp && tl_javaapp_window_forget) tl_javaapp_window_forget(s);
     return a_eglDestroySurface(d, s);
 }
 static EGLSurface w_eglCreatePbufferSurface(EGLDisplay d, EGLConfig c, const EGLint *at) { return a_eglCreatePbufferSurface(d, cfg_real(c), at); }
@@ -431,11 +472,33 @@ extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 /* Each swap in an autorelease pool: a game's own render thread (a pthread whose implicit pool drains only when it ends) would
  * otherwise keep what Metal autoreleases at present and read-back time, every frame. */
+/* At most 60 frames a second from any one thread (HUSK_MAX_FPS sets another cap, 0 none). A swap that goes to a pbuffer or to
+ * the compositor does not wait for the display, so a game swapping that way ran as fast as it could: Batman: Arkham City
+ * Lockdown swapped 500 times a second, each frame drawn for nothing, the GPU and a CPU core flat out and the phone hot. The
+ * wait is a sleep after a frame that came early; a frame that is late is not held back. */
+void tl_egl_pace_swap(void)
+{
+    static int fps = -1;
+    if (fps < 0) { const char *e = getenv("HUSK_MAX_FPS"); int v = e ? atoi(e) : 60; fps = v > 0 ? v : 0; }
+    if (!fps) return;
+    static __thread int64_t next;
+    const int64_t period = 1000000000ll / fps;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    if (next && now < next) {
+        int64_t wait = next - now;
+        struct timespec sl = { (time_t)(wait / 1000000000ll), (long)(wait % 1000000000ll) };
+        nanosleep(&sl, NULL);
+        now = next;
+    }
+    next = (next && now - next < period) ? next + period : now + period;
+}
 static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
     void *pool = objc_autoreleasePoolPush();
     EGLBoolean r = swap_buffers(d, s);
     objc_autoreleasePoolPop(pool);
+    tl_egl_pace_swap();
     return r;
 }
 /* The first swap of each surface, what kind it is, and the thread: when a game's picture stops while it still swaps (Football
@@ -469,6 +532,14 @@ static EGLBoolean swap_buffers(EGLDisplay d, EGLSurface s)
     unsigned long n = atomic_fetch_add(&E.presented, 1) + 1;
     if (comp) {
         EGLint w = 0, h = 0;
+        int sv = tl_javaapp_window_swap ? shared_ctx_version(a_eglGetCurrentContext()) : 0;
+        if (sv) {
+            a_eglQuerySurface(d, s, EGL_WIDTH, &w); a_eglQuerySurface(d, s, EGL_HEIGHT, &h);
+            if (w > 0 && h > 0 && tl_javaapp_window_swap(s, w, h, sv)) {
+                if (n <= 3 || n % 600 == 0) tl_log_line("egl: swap #%lu (composited, on the GPU)", n);
+                return EGL_TRUE;
+            }
+        }
         const uint8_t *px = read_back(d, s, &w, &h);
         if (px && tl_javaapp_app_pixels) tl_javaapp_app_pixels(px, w, h);
         if (n <= 3 || n % 600 == 0) tl_log_line("egl: swap #%lu (composited)", n);
