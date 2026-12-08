@@ -1013,11 +1013,25 @@ static void Bundle_getString_or(tl_jcall *c)
 static void Intent_init_action(tl_jcall *c) { tl_jni_set_field(c->self, "action", "Ljava/lang/String;", vl(c->args[0].l)); }
 static void Intent_self(tl_jcall *c) { c->ret = vl(c->self); }
 static void PM_queryIntentActivities(tl_jcall *c) { (void)c; c->ret = vl(make("java/util/ArrayList")); }
-static void Context_getObbDir(tl_jcall *c) { char p[700]; snprintf(p, sizeof(p), "%s/obb", H.ext_files); mkdirs(p); c->ret = vl(new_file(p)); }
+/* Android's expansion-file folder is <shared storage>/Android/obb/<package>, not under the app's files: Unity looks there for
+ * main.<version>.<package>.obb (Call of Mini Zombies 2 and Dino Hunter keep their scenes in it) and was told
+ * Android/data/<package>/files/obb, where nothing ever is. The files that came with the app (beside its APKs, in obb/) are
+ * linked into the real one (tl_link_obbs). */
+static void obb_dir(char *p, size_t n)
+{
+    void tl_link_obbs(const char *apk, const char *ext, const char *pkg);
+    char ext[600];
+    snprintf(ext, sizeof(ext), "%s/sdcard", H.data);
+    snprintf(p, n, "%s/Android/obb/%s", ext, H.pkg);
+    mkdirs(p);
+    static char linked[128];   /* once per game (a switch starts another) */
+    if (strcmp(linked, H.pkg)) { snprintf(linked, sizeof(linked), "%s", H.pkg); tl_link_obbs(H.apk, ext, H.pkg); }
+}
+static void Context_getObbDir(tl_jcall *c) { char p[700]; obb_dir(p, sizeof(p)); c->ret = vl(new_file(p)); }
 static void Context_getObbDirs(tl_jcall *c)
 {
     jobj *a = tl_jni_new_obj_array(C("java/io/File"), 1);
-    char p[700]; snprintf(p, sizeof(p), "%s/obb", H.ext_files); mkdirs(p);
+    char p[700]; obb_dir(p, sizeof(p));
     a->oarr.v[0] = new_file(p);
     c->ret = vl(a);
 }

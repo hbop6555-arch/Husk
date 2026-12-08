@@ -203,6 +203,13 @@ bool tl_unity_start(const tl_unity_config *cfg)
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     tl_jni_init();
     tl_hle_configure(cfg->package_name, cfg->apk_path, cfg->data_dir, cfg->width, cfg->height);
+    {   /* the offline currency top-ups (husk-tl-game-saves.inc) were only made on the Java-app path, and the Call of Mini games
+         * run here: their saves are in Application.persistentDataPath, <data>/sdcard/Android/data/<package>/files */
+        void tl_game_saves_prepare(const char *data, const char *ext, const char *pkg);
+        char ext[1100];
+        snprintf(ext, sizeof(ext), "%s/sdcard", cfg->data_dir);
+        tl_game_saves_prepare(cfg->data_dir, ext, cfg->package_name);
+    }
     set_command_line();
     tl_jni_hle_install();
     keyboard_install();

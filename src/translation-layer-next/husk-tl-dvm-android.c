@@ -1361,7 +1361,8 @@ static void stub_lib(const char *name, uint64_t size, void *dir)
  * OBB was missing while its engine opened it. So each is linked into the app's own Android/obb/<package> before the app starts:
  * a hard link (the same volume: no copy, and no path that a reinstall moves), else a symbolic one. A link whose target is gone
  * (a symbolic one from before the container moved) is made again; a real file there is left alone. */
-static void link_obbs(const char *apk, const char *ext, const char *pkg)
+void tl_link_obbs(const char *apk, const char *ext, const char *pkg);   /* also the Unity path's getObbDir (husk-tl-jni-hle.c) */
+void tl_link_obbs(const char *apk, const char *ext, const char *pkg)
 {
     const char *slash = apk ? strrchr(apk, '/') : NULL;
     if (!slash || !pkg[0]) return;
@@ -1384,10 +1385,10 @@ static void link_obbs(const char *apk, const char *ext, const char *pkg)
         if (stat(dst, &st) == 0) continue;
         if (lstat(dst, &st) == 0) { if (!S_ISLNK(st.st_mode)) continue; unlink(dst); }
         if (link(src, dst) == 0 || symlink(src, dst) == 0) linked++;
-        else tl_log_line("javaapp: could not put the expansion file %s in Android/obb/%s (%s)", e->d_name, pkg, strerror(errno));
+        else tl_log_line("husk: could not put the expansion file %s in Android/obb/%s (%s)", e->d_name, pkg, strerror(errno));
     }
     closedir(d);
-    if (linked) tl_log_line("javaapp: %d expansion file(s) linked into Android/obb/%s, where the app's Java code looks", linked, pkg);
+    if (linked) tl_log_line("husk: %d expansion file(s) linked into Android/obb/%s, where the app looks", linked, pkg);
 }
 
 bool tl_javaapp_start(const tl_javaapp_config *cfg)
@@ -1431,7 +1432,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     if (cfg->package_name && cfg->package_name[0]) snprintf(A.pkg, sizeof(A.pkg), "%s", cfg->package_name);
     husk_aosp_set_session(A.pkg, cfg->width, cfg->height);
     tl_log_line("javaapp: %s, launcher %s, application %s", A.pkg, A.activity, A.application[0] ? A.application : "(none)");
-    link_obbs(cfg->apk_path, A.ext, A.pkg);
+    tl_link_obbs(cfg->apk_path, A.ext, A.pkg);
     {   /* Android/data/<package>/files exists on a phone before an app first asks for it (the system makes it), and apps write
            there by its /sdcard path without asking: Arkham Origins' first write of PlayerSave.bin failed with ENOENT */
         char p[1400];
