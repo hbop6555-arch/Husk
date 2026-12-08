@@ -2565,6 +2565,24 @@ NAT(Display_getRectSize)
     return true;
 }
 
+/* Display.getRotation: the framework's (Husk 3.4) is always 0, natural portrait. A phone showing a landscape game is turned by 90 or
+ * 270 on Android, and games remap the motion sensors' portrait axes by it: Lockdown read 0, kept the axes, and in landscape saw the
+ * phone rolled far to one side, so every batarang flew left. The answer follows the iPhone's interface orientation; a landscape
+ * screen whose orientation is not known yet (or not turned yet) is taken as iOS's usual one, landscapeRight = ROTATION_90. */
+int tl_ui_rotation(void);
+NAT(Display_getRotation)
+{
+    (void)self; (void)a;
+    int w, h, r = tl_ui_rotation();
+    screen_size(&w, &h);
+    if (w > h) { if (r != 1 && r != 3) r = 1; }
+    else if (r != 2) r = 0;
+    static atomic_int said;
+    if (!atomic_exchange(&said, 1))
+        tl_log_line("javaapp: Display.getRotation answers %d (the screen is %dx%d, turned %d degrees), as Android does", r, w, h, r * 90);
+    ret->j = 0; ret->i = r;
+    return true;
+}
 NAT(Display_getWidth) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = w; return true; }
 NAT(Display_getHeight) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = h; return true; }
 
@@ -2977,6 +2995,7 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
         if (!strcmp(name, "getRealSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getRealSize;
         if (!strcmp(name, "getRectSize") && !strcmp(sig, "(Landroid/graphics/Rect;)V")) return Display_getRectSize;
         if (!strcmp(name, "getWidth") && !strcmp(sig, "()I")) return Display_getWidth;
+        if (!strcmp(name, "getRotation") && !strcmp(sig, "()I")) return Display_getRotation;
         if (!strcmp(name, "getHeight") && !strcmp(sig, "()I")) return Display_getHeight;
     }
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;

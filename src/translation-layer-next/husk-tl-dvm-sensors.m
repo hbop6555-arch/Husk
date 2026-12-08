@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 #include <time.h>
 
 #if TARGET_OS_IOS
@@ -22,6 +23,8 @@
 #endif
 
 #include "husk-tl-dvm-internal.h"
+
+void tl_log_line(const char *fmt, ...);
 
 enum { T_ACCEL = 1, T_MAGNETIC = 2, T_GYRO = 4, T_GRAVITY = 9, T_LINEAR = 10, T_ROTATION = 11, T_GAME_ROTATION = 15, T_MAX = 16 };
 
@@ -32,6 +35,7 @@ static struct {
     int users[T_MAX];
 } S;
 static NSLock *g_lock;
+static int g_q_conj = -1;      /* the attitude quaternion: -1 not checked yet, 0 as Android's, 1 its inverse */
 
 static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000ll + t.tv_nsec; }
 
@@ -90,6 +94,22 @@ static void restart(int type, double period)
                 float g[3] = { (float)(-m.gravity.x * 9.80665), (float)(-m.gravity.y * 9.80665), (float)(-m.gravity.z * 9.80665) };
                 float l[3] = { (float)(-m.userAcceleration.x * 9.80665), (float)(-m.userAcceleration.y * 9.80665), (float)(-m.userAcceleration.z * 9.80665) };
                 CMQuaternion q = m.attitude.quaternion;
+                /* Android's rotation vector turns the device's axes into the world's: the third row of its matrix
+                 * (getRotationMatrixFromVector) is "up" in device axes, which is what the accelerometer reads. The quaternion
+                 * is checked against gravity once the phone is tilted enough to tell, and turned the other way if it is the
+                 * inverse rotation; otherwise games that read tilt from it (Lockdown's batarangs) see the wrong angles. */
+                if (g_q_conj < 0) {
+                    double ux = -m.gravity.x, uy = -m.gravity.y, uz = -m.gravity.z;
+                    double row = 2 * (q.x * q.z - q.w * q.y) * ux + 2 * (q.y * q.z + q.w * q.x) * uy;
+                    double col = 2 * (q.x * q.z + q.w * q.y) * ux + 2 * (q.y * q.z - q.w * q.x) * uy;
+                    (void)uz;
+                    if (fabs(row - col) > 0.3) {
+                        g_q_conj = col > row;
+                        tl_log_line("sensors: CoreMotion's attitude, checked against gravity, %s",
+                                    g_q_conj ? "is the inverse of Android's rotation vector: it is inverted for the games" : "matches Android's rotation vector");
+                    }
+                }
+                if (g_q_conj == 1) { q.x = -q.x; q.y = -q.y; q.z = -q.z; }
                 float r[5] = { (float)q.x, (float)q.y, (float)q.z, (float)q.w, 0 };
                 put(T_GRAVITY, g, 3); put(T_LINEAR, l, 3); put(T_ROTATION, r, 5); put(T_GAME_ROTATION, r, 4);
             }];
@@ -159,6 +179,41 @@ NAT(N_read)
     [g_lock unlock];
     *ret = J(ts);
     return true;
+}
+
+/* The screen's rotation, as Display.getRotation gives it (Surface.ROTATION_0/90/180/270 = 0..3), from the window scene's interface
+ * orientation; -1 while it is not known. iOS's landscapeRight (top of the phone to the left: turned counter-clockwise) is Android's
+ * ROTATION_90. Read on the main thread (UIKit); another thread waits for it at most 300 ms, then has the last answer. */
+static _Atomic int g_ui_rot = -1;
+#if TARGET_OS_IOS
+static void ui_rot_update(void)
+{
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        int r = -1;
+        switch (((UIWindowScene *)s).interfaceOrientation) {
+        case UIInterfaceOrientationPortrait: r = 0; break;
+        case UIInterfaceOrientationLandscapeRight: r = 1; break;
+        case UIInterfaceOrientationPortraitUpsideDown: r = 2; break;
+        case UIInterfaceOrientationLandscapeLeft: r = 3; break;
+        default: break;
+        }
+        if (r >= 0) { atomic_store(&g_ui_rot, r); return; }
+    }
+}
+#endif
+int tl_ui_rotation(void);
+int tl_ui_rotation(void)
+{
+#if TARGET_OS_IOS
+    if ([NSThread isMainThread]) ui_rot_update();
+    else {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{ ui_rot_update(); dispatch_semaphore_signal(done); });
+        if (atomic_load(&g_ui_rot) < 0) dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
+    }
+#endif
+    return atomic_load(&g_ui_rot);
 }
 
 /* The battery, as BatteryManager and ACTION_BATTERY_CHANGED give it: UIDevice's level and state, read on the main thread (UIKit) and kept
