@@ -224,6 +224,10 @@ static void *heartbeat_thread(void *arg)
         unsigned long f = engine_frames();
 #if TARGET_OS_IPHONE
         size_t guest_va = 0, va = tl_mm_address_space_used(&guest_va);
+        {   /* far more than a game usually has: say once what it is */
+            static bool said_va;
+            if (!said_va && tick >= 4 && va > ((size_t)5 << 30)) { said_va = true; tl_mm_address_space_report(); }
+        }
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
         tl_log_line("unity: alive: %lu frames (+%lu) at %02d:%02d:%02d, %zu MiB left before jetsam, %.1f GiB of address space mapped (%.1f GiB by the game)",
                     f, f - last, lt.tm_hour, lt.tm_min, lt.tm_sec, os_proc_available_memory() >> 20, va / 1073741824.0, guest_va / 1073741824.0);

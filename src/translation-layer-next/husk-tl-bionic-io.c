@@ -1402,6 +1402,40 @@ size_t tl_mm_address_space_used(size_t *guest)
     if (guest) *guest = anon_total();
     return total;
 }
+/* What that address space is made of, largest first: mappings of one kind (the kernel's tag) and size are counted together,
+ * so forty thread stacks read as one line. For a game with far more mapped than others (Football Heroes Online has 5.8 GiB
+ * from its first second where the other 32-bit games have 3, and a sideloaded Husk about 8 in all). */
+void tl_mm_address_space_report(void)
+{
+    enum { KINDS = 96, SHOWN = 14 };
+    struct { vm_size_t sz; unsigned tag, n, prot; size_t resident; } k[KINDS];
+    int nk = 0;
+    size_t other = 0;
+    for (vm_address_t a = 0;;) {
+        vm_size_t sz = 0; natural_t depth = 0;
+        vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        if (!info.is_submap && !(info.user_tag == VM_MEMORY_GUARD && info.max_protection == VM_PROT_NONE)) {
+            int at = -1;
+            for (int i = 0; i < nk && at < 0; i++) if (k[i].sz == sz && k[i].tag == info.user_tag) at = i;
+            if (at < 0 && nk < KINDS && sz >= ((vm_size_t)4 << 20)) { at = nk++; k[at].sz = sz; k[at].tag = info.user_tag; k[at].n = 0; k[at].prot = (unsigned)info.protection; k[at].resident = 0; }
+            if (at >= 0) { k[at].n++; k[at].resident += (size_t)info.pages_resident * (size_t)vm_page_size; }
+            else other += sz;
+        }
+        a += sz;
+    }
+    tl_log_line("mem: the address space by kind and size of mapping, largest first (tag = the kernel's VM_MEMORY_ number):");
+    for (int shown = 0; shown < SHOWN; shown++) {
+        int best = -1;
+        for (int i = 0; i < nk; i++) if (k[i].n && (best < 0 || (size_t)k[i].sz * k[i].n > (size_t)k[best].sz * k[best].n)) best = i;
+        if (best < 0) break;
+        tl_log_line("mem:   %5zu MiB = %u x %zu MiB, tag %u, %c%c%c, %zu MiB of it in use", ((size_t)k[best].sz * k[best].n) >> 20, k[best].n,
+                    (size_t)k[best].sz >> 20, k[best].tag, (k[best].prot & VM_PROT_READ) ? 'r' : '-', (k[best].prot & VM_PROT_WRITE) ? 'w' : '-',
+                    (k[best].prot & VM_PROT_EXECUTE) ? 'x' : '-', k[best].resident >> 20);
+        k[best].n = 0;
+    }
+    tl_log_line("mem:   %5zu MiB in mappings under 4 MiB each, or past the %d kinds counted", other >> 20, (int)KINDS);
+}
 
 void *tl_ld_map_code(const char *path, uint64_t off, size_t len, void *at);
 static void *b_mmap(void *addr, size_t len, int prot, int flags, int fd, long off)

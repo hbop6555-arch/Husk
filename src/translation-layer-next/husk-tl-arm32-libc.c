@@ -57,7 +57,7 @@ const char *tl_path_resolve(const char *path, char *buf, size_t n);   /* husk-tl
 
 static inline uint8_t *H(uint32_t va) { return va ? tl_a32_host(va) : NULL; }
 static inline const char *S(uint32_t va) { return (const char *)H(va); }
-static inline uint32_t VA(const void *host) { return host ? (uint32_t)((const uint8_t *)host - tl_a32_host(0)) : 0; }
+static inline uint32_t VA(const void *host) { return host ? tl_a32_guest_of(host) : 0; }
 static inline uint32_t ld32(uint32_t va) { uint32_t v = 0; uint8_t *p = H(va); if (p) memcpy(&v, p, 4); return v; }
 static inline void st32(uint32_t va, uint32_t v) { uint8_t *p = H(va); if (p) memcpy(p, &v, 4); }
 static inline void st16(uint32_t va, uint16_t v) { uint8_t *p = H(va); if (p) memcpy(p, &v, 2); }
@@ -157,19 +157,29 @@ static void x___errno(a32dyn_cpu *c, void *d) { c->r[0] = errno_va(); }
 
 /* ------------------------------------------------------------------ heap */
 
-/* Size classes of 16 << k bytes, each block led by an 8-byte header, freed blocks kept per class. The loader's
- * bump allocator (tl_a32_alloc) supplies the memory. */
-#define NCLS 28
+/* Size classes, each block led by an 8-byte header, freed blocks kept per class. The loader's bump allocator
+ * (tl_a32_alloc) supplies the memory. The classes are 16-byte steps up to 128, then eight steps to each doubling
+ * (144, 160 .. 256, 288 .. 512, ...), so a block is at most an eighth larger than asked. They were powers of two: Unreal
+ * Engine 3 asks for 2^n bytes plus its own 24-byte header all the time, each of which took 2^(n+1) (512 KiB of texture
+ * in a 1 MiB block), and Batman: Arkham City Lockdown used the whole guest heap up while loading. */
+#define NCLS 192
 #define HEAP_MAGIC 0xA32A110Cu
 static pthread_mutex_t g_heap_lk = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_free[NCLS];
 
-static int size_class(uint32_t n)
+static uint32_t class_size(uint32_t k)
 {
-    int k = 0;
-    uint32_t s = 16;
-    while (s < n && k < NCLS - 1) { s <<= 1; k++; }
-    return k;
+    if (k < 8) return 16u * (k + 1);
+    uint32_t e = (k - 8) / 8, s = (k - 8) % 8;
+    return (128u << e) + (16u << e) * (s + 1);
+}
+static int size_class(uint32_t n)      /* the smallest class that holds n bytes (n at most 1 GiB) */
+{
+    if (n <= 128) return n ? (int)((n + 15) / 16) - 1 : 0;
+    uint32_t e = (uint32_t)(31 - __builtin_clz(n - 1)) - 7;     /* 128 << e < n <= 256 << e */
+    uint32_t step = 16u << e, s = (n - (128u << e) + step - 1) / step - 1;
+    int k = (int)(8 + e * 8 + s);
+    return k < NCLS ? k : NCLS - 1;
 }
 uint32_t a32x_malloc(uint32_t n)
 {
@@ -180,7 +190,7 @@ uint32_t a32x_malloc(uint32_t n)
     if (g_free[k]) { p = g_free[k]; g_free[k] = ld32(p); }
     pthread_mutex_unlock(&g_heap_lk);
     if (!p) {
-        uint32_t b = tl_a32_alloc((16u << k) + 16u);
+        uint32_t b = tl_a32_alloc(class_size((uint32_t)k) + 16u);
         if (!b) { tl_log_line("a32: guest heap full (%u bytes wanted)", n); return 0; }
         p = b + 16u;
     }
@@ -192,7 +202,7 @@ static uint32_t block_cap(uint32_t p)
 {
     if (!p || ld32(p - 4) != HEAP_MAGIC) return 0;
     uint32_t k = ld32(p - 8);
-    return k < NCLS ? 16u << k : 0;
+    return k < NCLS ? class_size(k) : 0;
 }
 void a32x_free(uint32_t p)
 {
@@ -1400,7 +1410,7 @@ static void x_getspecific(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] < NKEYS ? 
 static void x_setspecific(a32dyn_cpu *c, void *d) { if (c->r[0] < NKEYS) t_keyval[c->r[0]] = c->r[1]; c->r[0] = 0; }
 
 /* threads: a guest pthread_t is a small number naming the host thread */
-typedef struct { uint32_t pc, arg, ret; pthread_t th; bool used, detached, done; } gthread;
+typedef struct { uint32_t pc, arg, ret, stack; pthread_t th; bool used, detached, done; } gthread;
 static gthread g_threads[1024];
 static pthread_mutex_t g_threads_lk = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint32_t t_self;
@@ -1408,6 +1418,8 @@ static void *gthread_main(void *p)
 {
     gthread *t = p;
     t_self = (uint32_t)(t - g_threads);
+    { void tl_thread_altstack(void); tl_thread_altstack(); }   /* a fault that leaves this thread's stack unusable is still reported */
+    tl_a32_thread_stack_size(t->stack);
     uint32_t r = (uint32_t)tl_a32_call(t->pc, t->arg, 0, 0, 0);
     if (t->ret == 0) t->ret = r;   /* pthread_exit may have set it */
     /* a detached thread's number is free once it ends (only join freed them: a game that starts a thread per request
@@ -1424,11 +1436,16 @@ static void x_pthread_create(a32dyn_cpu *c, void *d)
     uint32_t i;
     for (i = 1; i < 1024; i++) if (!g_threads[i].used) break;
     if (i < 1024) { g_threads[i].used = true; g_threads[i].pc = c->r[2]; g_threads[i].arg = c->r[3]; g_threads[i].ret = 0; g_threads[i].detached = g_threads[i].done = false; }
+    if (i < 1024) g_threads[i].stack = c->r[1] ? ld32(c->r[1] + 8) : 0;   /* bionic's attr: stack_size at 8 */
     pthread_mutex_unlock(&g_threads_lk);
     if (i >= 1024) { c->r[0] = 11; return; }
     pthread_attr_t a;
     pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 1u << 20);
+    /* The host stack: guest code does not run on it (that has its own, in guest memory), but everything the guest calls
+     * does, and a JNI call from here runs Java in the interpreter. With 1 MiB the interpreter had 640 KiB before it must
+     * throw StackOverflowError, and Batman: Arkham Origins' callbacks into Java did (JavaCallback_HasOfferInit, 19 times
+     * JavaCallback_AndroidIAPIsAmazonBuild). 8 MiB of address space; pages are used as touched. */
+    pthread_attr_setstacksize(&a, 8u << 20);
     bool det = c->r[1] && (ld32(c->r[1]) & 1);   /* bionic's attr: flags at 0, PTHREAD_ATTR_FLAG_DETACHED is 1 */
     if (det) { g_threads[i].detached = true; pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); }
     int r = pthread_create(&g_threads[i].th, &a, gthread_main, &g_threads[i]);
@@ -1481,8 +1498,16 @@ static void x_pthread_exit(a32dyn_cpu *c, void *d)
 /* pthread_attr_setdetachstate / getdetachstate: kept in the attr's flags word, as bionic does, for pthread_create */
 static void x_attr_setdetach(a32dyn_cpu *c, void *d) { uint32_t f = ld32(c->r[0]); st32(c->r[0], c->r[1] == 1 ? f | 1u : f & ~1u); c->r[0] = 0; }
 static void x_attr_getdetach(a32dyn_cpu *c, void *d) { if (c->r[1]) st32(c->r[1], ld32(c->r[0]) & 1u); c->r[0] = 0; }
-/* pthread_attr_getstacksize(attr, &size): the stack a guest thread gets here (x_pthread_create) */
-static void x_attr_getstacksize(a32dyn_cpu *c, void *d) { if (c->r[1]) st32(c->r[1], 1u << 20); c->r[0] = 0; }
+/* pthread_attr_setstacksize / getstacksize: kept in the attr as bionic does (stack_size at 8), for x_pthread_create, which
+ * gives a new thread a guest stack of that size (at least 1 MiB, at most 16). It was ignored: a thread asking for more than
+ * 1 MiB ran off its stack into whatever lay below. */
+static void x_attr_setstacksize(a32dyn_cpu *c, void *d) { if (c->r[0]) st32(c->r[0] + 8, c->r[1]); c->r[0] = 0; }
+static void x_attr_getstacksize(a32dyn_cpu *c, void *d)
+{
+    uint32_t n = c->r[0] ? ld32(c->r[0] + 8) : 0;
+    if (c->r[1]) st32(c->r[1], n < (1u << 20) ? 1u << 20 : n > (16u << 20) ? 16u << 20 : n);
+    c->r[0] = 0;
+}
 static void x_gettid(a32dyn_cpu *c, void *d) { uint64_t t = 0; pthread_threadid_np(NULL, &t); c->r[0] = (uint32_t)t; }
 static void x_getpid(a32dyn_cpu *c, void *d) { c->r[0] = (uint32_t)getpid(); }
 static void x_sched_yield(a32dyn_cpu *c, void *d) { sched_yield(); c->r[0] = 0; }
@@ -2197,6 +2222,7 @@ static int sl_step(slobj *o)
 static void *sl_service(void *arg)
 {
     (void)arg;
+    { void tl_thread_altstack(void); tl_thread_altstack(); }
 #if defined(__APPLE__)
     pthread_setname_np("husk-opensl");
 #endif
@@ -2243,7 +2269,7 @@ static void sl_kick(void)   /* g_sl_lk held: something to play; start the OpenSL
     if (!g_sl_running) {
         pthread_attr_t at;
         pthread_attr_init(&at);
-        pthread_attr_setstacksize(&at, 1u << 20);
+        pthread_attr_setstacksize(&at, 4u << 20);    /* it runs the game's buffer callbacks, which may call anything */
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&g_sl_th, &at, sl_service, NULL) == 0) g_sl_running = true;
         pthread_attr_destroy(&at);
@@ -4430,6 +4456,7 @@ static const xent g_x[] = {
     { "AAssetDir_rewind", x_AAssetDir_rewind }, { "pthread_exit", x_pthread_exit }, { "pthread_attr_getstacksize", x_attr_getstacksize },
     { "pthread_kill", x_ok }, { "pthread_setname_np", x_ok }, { "pthread_attr_destroy", x_ok },
     { "pthread_attr_setdetachstate", x_attr_setdetach }, { "pthread_attr_getdetachstate", x_attr_getdetach },
+    { "pthread_attr_setstacksize", x_attr_setstacksize },
     { "AAsset_seek", x_AAsset_seek }, { "AAsset_seek64", x_AAsset_seek }, { "AAsset_getRemainingLength", x_AAsset_getRemainingLength },
     { "AAsset_openFileDescriptor", x_AAsset_openFileDescriptor }, { "ANativeWindow_setBuffersGeometry", x_null },
     { "ANativeWindow_getWidth", x_ANativeWindow_getWidth }, { "ANativeWindow_getHeight", x_ANativeWindow_getHeight },
