@@ -265,6 +265,7 @@ static void call_native(const char *name, const char *sig, uintptr_t a, uintptr_
 }
 #define NATIVE_VOID(name, sig, a, b) call_native(name, sig, (uintptr_t)(a), (uintptr_t)(b))
 
+static atomic_bool g_unity_main_done;   /* UnityMain has left its loop (tl_unity_stop waits for this, not for ever) */
 static void *unity_main(void *arg)
 {
     (void)arg;
@@ -324,6 +325,7 @@ static void *unity_main(void *arg)
         usleep(2000);
     }
     g_unity_jmp_armed = 0;
+    atomic_store(&g_unity_main_done, true);
     return NULL;
 }
 
@@ -359,6 +361,7 @@ bool tl_unity_run(void)
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
+    atomic_store(&g_unity_main_done, false);
     if (pthread_create(&U.thread, &a, unity_main, NULL) != 0) return false;
     U.thread_started = true;
     return true;
@@ -622,9 +625,25 @@ void tl_unity_set_paused(bool paused) { atomic_store(&U.paused, paused); }
 unsigned long tl_unity_frames(void) { return atomic_load(&U.frames); }
 void tl_unity_poke(int signo) { if (U.thread_started) pthread_kill(U.thread, signo); }
 
-void tl_unity_stop(void)
+/* The engine's main thread leaves its loop at the next frame or pause check. A switch used to wait for it with no limit, and
+ * Switch Without Closing Husk sat on its spinner when the engine was stuck in a frame; now it gives up after 5 s and says so,
+ * and the switch reports that the game did not stop (Close Husk is the way out then). */
+bool tl_unity_stop(void)
 {
     atomic_store(&U.stop, true);
-    if (U.thread_started) { pthread_join(U.thread, NULL); U.thread_started = false; }
+    if (U.thread_started) {
+        int waited = 0;
+        while (!atomic_load(&g_unity_main_done) && waited < 5000) { usleep(10000); waited += 10; }
+        if (!atomic_load(&g_unity_main_done)) {
+            tl_log_line("unity: the engine's main thread did not stop within 5 s (at frame %lu, %s)", (unsigned long)atomic_load(&U.frames),
+                        atomic_load(&U.paused) ? "pausing" : "inside a frame");
+            return false;
+        }
+        pthread_join(U.thread, NULL);
+        U.thread_started = false;
+        tl_log_line("unity: the engine's main thread stopped (%d ms)", waited);
+    }
     atomic_store(&U.stop, false);
+    atomic_store(&g_unity_main_done, false);
+    return true;
 }

@@ -524,7 +524,7 @@ void husk_native_unload(void)
     }
     else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
     else if (A.engine == ENGINE_GODOT) tl_godot_stop();
-    else if (A.engine == ENGINE_UNITY) tl_unity_stop();
+    else if (A.engine == ENGINE_UNITY && !tl_unity_stop()) { tl_log_line("native: the game did not end; close Husk to start another game"); return; }
     if (tl_dvm_running()) tl_dvm_drop_app();
     tl_ld_reset_session();
     A.nextra = 0;

@@ -548,6 +548,12 @@ static jvalue *field_slot(jobj *o, tl_jfield *f)
         jvalue *dvm_grow_slots(jobj *, uint32_t);
         return &dvm_grow_slots(o, f->index + 8)[f->index];
     }
+    /* A field ID of one class used on an object of another (a subclass): Android declares ApplicationInfo.metaData in its
+     * superclass PackageItemInfo, and libunity looks it up there. Fields here are numbered per class, so that ID's slot 0
+     * was the ApplicationInfo's sourceDir; Unity called getString on a String, never saw unity.build-id, and mounted no
+     * expansion file (Call of Mini Zombies 2 and Dino Hunter without their scenes). The field of the object's own class with
+     * the same name and type is the one meant. */
+    if (o->cls && f->cls && o->cls != f->cls) f = lookup_field(o->cls, f->name, f->sig, false, true);
     if (f->index >= o->nfields) {
         uint32_t n = f->index + 8;
         o->fields = husk_gc_obj_resize(o->fields, n * sizeof(jvalue), true);
