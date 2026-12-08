@@ -1198,6 +1198,9 @@ static void *gl_main(void *arg)
         if (app) ft_report();
         objc_autoreleasePoolPop(frame_pool);
     }
+    /* the app has ended: this thread lets go of its contexts, so they can be destroyed (tl_egl_end_app_contexts) */
+    makeCurrent(dpy, NULL, NULL, NULL);
+    pthread_mutex_lock(&E2.lk); E2.ready = false; E2.ui = NULL; E2.on = false; E2.tex = 0; E2.seq++; pthread_mutex_unlock(&E2.lk);
     return NULL;
 }
 
@@ -1448,6 +1451,7 @@ void tl_javaapp_stop(void)
     atomic_store(&A.ended, true);
     if (A.app_started) { pthread_join(A.app_thread, NULL); A.app_started = false; }
     if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
+    { void tl_egl_end_app_contexts(void); tl_egl_end_app_contexts(); }   /* its GPU memory goes with it */
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
     { void tl_audio_reset(void); tl_audio_reset(); }   /* the old app's threads may still feed its music (husk-tl-dvm-audio.c) */
