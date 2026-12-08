@@ -2802,6 +2802,7 @@ static char *shsrc_take(uint32_t sh)
     pthread_mutex_unlock(&g_shsrc_lk);
     return r;
 }
+static void fragsh_note(uint32_t sh, bool frag);   /* below, with gl_shader_source */
 static void gl_compiled(uint32_t sh)
 {
     char *src = shsrc_take(sh);
@@ -2891,6 +2892,7 @@ static void gl_call(a32dyn_cpu *c, void *data)
             gl_err_note(e, c, err);
         }
         if (e->name[2] == 'C' && !strcmp(e->name, "glCompileShader")) gl_compiled(c->r[0]);
+        if (e->name[2] == 'C' && !strcmp(e->name, "glCreateShader")) fragsh_note((uint32_t)r, c->r[0] == 0x8B30 /* GL_FRAGMENT_SHADER */);
     }
     if (onech) {
         static atomic_int said;
@@ -2928,29 +2930,76 @@ static void gl_bind_buffer(a32dyn_cpu *c, void *data)
     gl_call(c, data);
 }
 static glent g_shadersrc = { "glShaderSource", "v", NULL, false };
+/* Fragment shaders by name (glCreateShader(GL_FRAGMENT_SHADER) in gl_call), for gl_shader_source */
+static uint8_t g_fragsh[8192];
+static void fragsh_note(uint32_t sh, bool frag)
+{
+    if (sh < 8 * sizeof(g_fragsh)) {
+        if (frag) __atomic_fetch_or(&g_fragsh[sh >> 3], (uint8_t)(1u << (sh & 7)), __ATOMIC_RELAXED);
+        else __atomic_fetch_and(&g_fragsh[sh >> 3], (uint8_t)~(1u << (sh & 7)), __ATOMIC_RELAXED);
+    }
+}
+static bool fragsh_is(uint32_t sh) { return sh < 8 * sizeof(g_fragsh) && (__atomic_load_n(&g_fragsh[sh >> 3], __ATOMIC_RELAXED) >> (sh & 7)) & 1; }
+static bool has_word(const char *s, const char *w)
+{
+    size_t n = strlen(w);
+    for (const char *p = strstr(s, w); p; p = strstr(p + 1, w)) {
+        char a = p > s ? p[-1] : ' ', b = p[n];
+        bool ida = (a >= 'a' && a <= 'z') || (a >= 'A' && a <= 'Z') || (a >= '0' && a <= '9') || a == '_';
+        bool idb = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+        if (!ida && !idb) return true;
+    }
+    return false;
+}
+/* glShaderSource. GLSL ES 1.00 allows dFdx, dFdy and fwidth only after "#extension GL_OES_standard_derivatives : enable".
+ * Adreno's and Mali's compilers took them without it, and games shipped so: Unreal Engine 3's Android shader builder writes the
+ * directive on every platform but Android (ES2ShaderSourceFromKeys) while it still defines USE_DERIVATIVES when the driver
+ * lists the extension. ANGLE refuses such a shader. Arkham Origins draws all its text with one (Scaleform's distance-field text,
+ * TextDFA: smoothstep over DUDX = dFdx), so the program never built and no text showed. A fragment shader of ES 1.00 that
+ * uses them without the directive gets it, after #version if there is one. The source is also kept for the compile log. */
 static void gl_shader_source(a32dyn_cpu *c, void *data)
 {
     glent *e = data;
     if (!e->fn && !e->missing) { e->fn = tl_egl_resolve(e->name); e->missing = !e->fn; }
     if (!e->fn) return;
+    void (*fn)(uint32_t, int32_t, const char *const *, const int32_t *) = (void (*)(uint32_t, int32_t, const char *const *, const int32_t *))e->fn;
     uint32_t n = c->r[1] > 64 ? 64 : c->r[1];
     const char *src[64];
     for (uint32_t i = 0; i < n; i++) src[i] = S(ld32(c->r[2] + 4 * i));
-    ((void (*)(uint32_t, int32_t, const char *const *, const int32_t *))e->fn)(c->r[0], (int32_t)n, src, (const int32_t *)(void *)H(c->r[3]));
-    /* a copy for the compile log (gl_compiled) */
     const int32_t *lens = c->r[3] ? (const int32_t *)(void *)H(c->r[3]) : NULL;
     size_t tot = 1;
     for (uint32_t i = 0; i < n; i++) if (src[i]) tot += lens && lens[i] >= 0 ? (size_t)lens[i] : strlen(src[i]);
-    char *all = tot < (1u << 20) ? malloc(tot) : NULL;
-    if (all) {
-        size_t o = 0;
-        for (uint32_t i = 0; i < n; i++) if (src[i]) {
-            size_t k = lens && lens[i] >= 0 ? (size_t)lens[i] : strlen(src[i]);
-            memcpy(all + o, src[i], k); o += k;
-        }
-        all[o] = 0;
-        shsrc_keep(c->r[0], all);
+    static const char ext[] = "#extension GL_OES_standard_derivatives : enable\n";
+    char *all = tot < (1u << 22) ? malloc(tot + sizeof(ext)) : NULL;
+    if (!all) { fn(c->r[0], (int32_t)n, src, lens); return; }
+    size_t o = 0;
+    for (uint32_t i = 0; i < n; i++) if (src[i]) {
+        size_t k = lens && lens[i] >= 0 ? (size_t)lens[i] : strlen(src[i]);
+        memcpy(all + o, src[i], k); o += k;
     }
+    all[o] = 0;
+    bool add = fragsh_is(c->r[0]) && !strstr(all, "GL_OES_standard_derivatives")
+            && (has_word(all, "dFdx") || has_word(all, "dFdy") || has_word(all, "fwidth"));
+    const char *p = all;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (add && !strncmp(p, "#version", 8)) {                    /* ES 3 shaders have them built in */
+        const char *nl = strchr(p, '\n');
+        if (nl && memmem(p, (size_t)(nl - p), "300", 3)) add = false;
+        if (nl && memmem(p, (size_t)(nl - p), "310", 3)) add = false;
+        if (nl && memmem(p, (size_t)(nl - p), "320", 3)) add = false;
+    }
+    if (add) {
+        size_t at = 0;
+        if (!strncmp(p, "#version", 8)) { const char *nl = strchr(p, '\n'); at = nl ? (size_t)(nl + 1 - all) : o; }
+        memmove(all + at + sizeof(ext) - 1, all + at, o - at + 1);
+        memcpy(all + at, ext, sizeof(ext) - 1);
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            tl_log_line("gl: a fragment shader uses dFdx/fwidth without enabling GL_OES_standard_derivatives (Android drivers took that): the directive is added");
+        const char *one[1] = { all };
+        fn(c->r[0], 1, one, NULL);
+    } else fn(c->r[0], (int32_t)n, src, lens);
+    shsrc_keep(c->r[0], all);
 }
 
 static glent g_gl[] = {
