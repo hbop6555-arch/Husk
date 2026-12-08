@@ -2908,19 +2908,37 @@ NAT(Lockdown_restore_run)
     lockdown_give_suits((jobj *)outer.l, "the game's restore of its purchases");
     return true;
 }
-/* com.hvs.UE3JavaApp.vPushContentPurchased(sku): the bought item, then, for a suit, every suit */
+/* com.hvs.UE3JavaApp.vPushContentPurchased(sku): the bought item, then, for a suit, every suit. Anything else bought in the
+ * store is a WayneTech points pack (ArkhamMenuPurchaseWTPoints, packs A/B/C): its points come from the pack the player
+ * touched (the script's PointAmount; on Android the native GetPurchaseAmountByProductString only gives the price label "0.0"),
+ * so the purchase is told LOCKDOWN_WT_TIMES times. The save cannot be edited instead: UArkhamPlayerSaveData::CheckSumData
+ * keeps a CRC of the whole serialized object in it. */
+#define LOCKDOWN_WT_TIMES 10
+static bool lockdown_is_suit(const char *sku)
+{
+    const char *p = strstr(sku, "arkhamcity.");
+    if (!p) return false;
+    p += strlen("arkhamcity.");
+    for (size_t i = 0; i < sizeof(k_lockdown_suits) / sizeof(k_lockdown_suits[0]); i++) if (!strcmp(p, k_lockdown_suits[i])) return true;
+    return false;
+}
 NAT(Lockdown_push_purchased)
 {
     jobj *skuo = (jobj *)a[0].l;
     const char *sku = skuo ? tl_jni_string(skuo) : NULL;
-    if (!self || !sku || !strstr(sku, "arkhamcity.") || strstr(sku, "waynebucks")) { dvm_fast_path_decline(); return false; }
-    jvalue a3[3];
-    a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
-    a3[1].j = 0; a3[1].i = 1;
-    a3[2].j = 0; a3[2].l = skuo;
-    tl_jni_call(self, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
-    if (tl_jni_pending()) tl_jni_clear();
-    lockdown_give_suits(self, sku);
+    if (!self || !sku) { dvm_fast_path_decline(); return false; }
+    bool suit = lockdown_is_suit(sku);
+    int times = suit ? 1 : LOCKDOWN_WT_TIMES;
+    for (int i = 0; i < times; i++) {
+        jvalue a3[3];
+        a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
+        a3[1].j = 0; a3[1].i = 1;
+        a3[2].j = 0; a3[2].l = skuo;
+        tl_jni_call(self, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
+        if (tl_jni_pending()) { tl_jni_clear(); break; }
+    }
+    if (suit) lockdown_give_suits(self, sku);
+    else tl_log_line("javaapp: Lockdown: %s bought: told to the game %d times (WayneTech points)", sku, times);
     ret->j = 0;
     return true;
 }

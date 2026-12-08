@@ -30,6 +30,7 @@
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
 #include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
+#include "husk-tl-game-saves.inc"   /* offline currency top-ups in a few dead-server games' saves */
 
 void tl_nwindow_configure(int w, int h, void *layer);
 void *tl_nwindow_get(void);
@@ -1426,6 +1427,7 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
         snprintf(p, sizeof(p), "%s/Android/data/%s", A.ext, A.pkg); mkdir(p, 0755);
         snprintf(p, sizeof(p), "%s/Android/data/%s/files", A.ext, A.pkg); mkdir(p, 0755);
     }
+    tl_game_saves_prepare(A.data, A.ext, A.pkg);
     tl_nwindow_configure(cfg->width, cfg->height, cfg->metal_layer);
     if (cfg->angle_egl && !tl_egl_init(cfg->angle_egl, cfg->angle_gles, cfg->frame_dir, cfg->frame_every)) return false;
     { void tl_set_data_dir(const char *dir); tl_set_data_dir(A.data); }

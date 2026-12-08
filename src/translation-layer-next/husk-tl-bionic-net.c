@@ -475,7 +475,9 @@ static const char *const k_blocked_hosts[] = {
     "hasoffers.com", "applovin.com", "tapjoy.com", "tapjoyads.com", "adcolony.com", "inmobi.com", "mopub.com",
     "supersonicads.com", "appsflyer.com", "adjust.com", "kochava.com", "crashlytics.com", "doubleclick.net",
     "googlesyndication.com", "googleadservices.com", "admob.com", "millennialmedia.com", "playhaven.com", "heyzap.com",
-    "startappservice.com", "leadbolt.net", "revmob.com", "sponsorpay.com", "w3i.com", "adcolony.net", "unityads.unity3d.com", NULL
+    "startappservice.com", "leadbolt.net", "revmob.com", "sponsorpay.com", "w3i.com", "adcolony.net", "unityads.unity3d.com",
+    "res.trinitigame.cn",            /* TrinitiAds' list (the Call of Mini games), not their game servers */
+    NULL
 };
 bool tl_net_blocked_host(const char *host)
 {
