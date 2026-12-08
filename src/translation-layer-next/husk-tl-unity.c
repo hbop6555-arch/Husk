@@ -150,7 +150,7 @@ static void il2cpp_on_lib_init(tl_lib *L)
 static void keyboard_install(void);
 static void keyboard_deliver(void);
 
-static void *native_of(const char *cls, const char *name, const char *sig)
+static void *native_find(const char *cls, const char *name, const char *sig)
 {
     void *fn = tl_jni_native(cls, name, sig);
     /* Unity 6 registers the player's lifecycle natives (nativeRender, nativePause, ...) on the class that hosts it in an
@@ -159,6 +159,11 @@ static void *native_of(const char *cls, const char *name, const char *sig)
         fn = tl_jni_native("com/unity3d/player/UnityPlayerForActivityOrService", name, sig);
         if (!fn) fn = tl_jni_native("com/unity3d/player/UnityPlayerForGameActivity", name, sig);
     }
+    return fn;
+}
+static void *native_of(const char *cls, const char *name, const char *sig)
+{
+    void *fn = native_find(cls, name, sig);
     if (!fn) tl_log_line("unity: native %s.%s%s was not registered", cls, name, sig);
     return fn;
 }
@@ -534,7 +539,7 @@ static int64_t uptime_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTON
 void tl_unity_touch(int phase, int id, float x, float y)
 {
     typedef uint8_t (*inject_fn)(void *env, void *self, void *event, uintptr_t source);
-    inject_fn fn = (inject_fn)native_of("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;I)Z");
+    inject_fn fn = (inject_fn)native_find("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;I)Z");   /* quietly: Unity 2017 has only the next */
     if (!fn) fn = (inject_fn)native_of("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;)Z");
     if (!fn) return;
     pthread_mutex_lock(&T.lock);
@@ -583,7 +588,7 @@ static void inject(jobj *ev)
 {
     typedef uint8_t (*inject_fn)(void *env, void *self, void *event, uintptr_t source);
     /* The newer players take (InputEvent, int), older ones only the event; the extra argument is harmless to those. */
-    inject_fn fn = (inject_fn)native_of("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;I)Z");
+    inject_fn fn = (inject_fn)native_find("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;I)Z");   /* quietly: Unity 2017 has only the next */
     if (!fn) fn = (inject_fn)native_of("com/unity3d/player/UnityPlayer", "nativeInjectEvent", "(Landroid/view/InputEvent;)Z");
     if (fn) { fn(tl_jni_env(), U.player, ev, 0); if (tl_jni_pending()) tl_jni_clear(); }
     tl_jni_unref(ev);

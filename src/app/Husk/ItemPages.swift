@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import SwiftUI
 import UIKit
+import Darwin
 
 // MARK: - the top of every page
 
@@ -292,7 +293,10 @@ struct GamePage: View {
                 Router.shared.switchTo(app.id)
                 CrashReport.gameEnded()
                 HuskLog.flushNow()
-                exit(0)
+                // _exit, not exit: exit() also tears down the engine's libraries (ANGLE, Dynarmic) while the game's threads
+                // still run in them, and Husk hung there with a spinner. What must outlive the process is written first.
+                UserDefaults.standard.synchronize()
+                Darwin._exit(0)
             }
         } message: {
             Text("\(blockedBy ?? "The other game") is still loaded and only one game can run per session. Husk closes; open it again and \(app.label) starts by itself.")
@@ -532,7 +536,10 @@ struct PS4GamePage: View {
                 Router.shared.switchTo(game.libraryID)
                 CrashReport.gameEnded()
                 HuskLog.flushNow()
-                exit(0)
+                // _exit, not exit: exit() also tears down the engine's libraries (ANGLE, Dynarmic) while the game's threads
+                // still run in them, and Husk hung there with a spinner. What must outlive the process is written first.
+                UserDefaults.standard.synchronize()
+                Darwin._exit(0)
             }
         } message: {
             Text("\(blockedBy ?? "The other game") is still loaded and only one game can run per session. Husk closes; open it again and \(game.title) starts by itself.")
