@@ -314,16 +314,36 @@ static tl_run g_run;
 
 int tl_log_sink_fd = -1;
 
+/* A flood of log lines costs two writes each and pushes everything else out of the log the user copies: Football Heroes PRO wrote
+ * two lines for each of thousands of files it opened while loading, its touch handler one per touch. More than 400 lines in one
+ * second: the rest of that second are counted, not written, and the count is logged with the next line after it. */
+#define LOG_PER_SEC 400
+static _Atomic int64_t g_log_sec;
+static atomic_uint g_log_in_sec, g_log_dropped;
+static void log_emit(const char *fmt, va_list ap);
+static void log_note_drops(const char *fmt, ...) { va_list ap; va_start(ap, fmt); log_emit(fmt, ap); va_end(ap); }
 void tl_log_line(const char *fmt, ...)
+{
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t sec = (int64_t)now.tv_sec, cur = atomic_load(&g_log_sec);
+    if (sec != cur && atomic_compare_exchange_strong(&g_log_sec, &cur, sec)) {
+        atomic_store(&g_log_in_sec, 0);
+        unsigned dropped = atomic_exchange(&g_log_dropped, 0);
+        if (dropped) log_note_drops("log: %u lines left out in a second that had more than %d", dropped, LOG_PER_SEC);
+    }
+    if (atomic_fetch_add(&g_log_in_sec, 1) >= LOG_PER_SEC) { atomic_fetch_add(&g_log_dropped, 1); return; }
+    va_list ap;
+    va_start(ap, fmt);
+    log_emit(fmt, ap);
+    va_end(ap);
+}
+static void log_emit(const char *fmt, va_list ap)
 {
     /* Room for the newline and the terminator after the longest line. The limit used to be one too many:
      * a line of 511 characters or more wrote its terminator one byte past the buffer, into the saved registers
      * above it -- harmless until Unity logged its 3 KB OpenGL extension list and the function returned to garbage. */
     char line[2048];
-    va_list ap;
-    va_start(ap, fmt);
     int w = vsnprintf(line, sizeof(line) - 2, fmt, ap);
-    va_end(ap);
     if (w <= 0) {
         return;
     }

@@ -465,8 +465,41 @@ static int ai_flags_to_darwin(int f)
     return r;
 }
 
+/* Ad, tracking and analytics servers: the lookup fails at once, as with no network. Their companies are gone or their old SDKs are
+ * refused, and the SDKs in these games retry them forever from their own threads: connection attempts, 10 s read timeouts and
+ * everything built for each try (Vungle in Football Heroes PRO made 25,000 Java objects a second waiting on its server; Flurry,
+ * Swrve, GrowMobile, Fiksu, MobileAppTracking and Chartboost fail in every log). That is battery and heat for nothing. The game's own
+ * servers are never on this list. */
+static const char *const k_blocked_hosts[] = {
+    "vungle.com", "flurry.com", "chartboost.com", "growmobile.com", "swrve.com", "fiksu.com", "mobileapptracking.com",
+    "hasoffers.com", "applovin.com", "tapjoy.com", "tapjoyads.com", "adcolony.com", "inmobi.com", "mopub.com",
+    "supersonicads.com", "appsflyer.com", "adjust.com", "kochava.com", "crashlytics.com", "doubleclick.net",
+    "googlesyndication.com", "googleadservices.com", "admob.com", "millennialmedia.com", "playhaven.com", "heyzap.com",
+    "startappservice.com", "leadbolt.net", "revmob.com", "sponsorpay.com", "w3i.com", "adcolony.net", "unityads.unity3d.com", NULL
+};
+bool tl_net_blocked_host(const char *host)
+{
+    if (!host || !*host) return false;
+    size_t hn = strlen(host);
+    for (int i = 0; k_blocked_hosts[i]; i++) {
+        size_t bn = strlen(k_blocked_hosts[i]);
+        if (hn < bn || strcasecmp(host + hn - bn, k_blocked_hosts[i])) continue;
+        if (hn != bn && host[hn - bn - 1] != '.') continue;
+        enum { SAID = 32 };
+        static char said[SAID][64]; static int nsaid; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+        bool fresh = true;
+        pthread_mutex_lock(&lk);
+        for (int j = 0; j < nsaid; j++) if (!strncmp(said[j], host, sizeof(said[j]) - 1)) fresh = false;
+        if (fresh && nsaid < SAID) snprintf(said[nsaid++], sizeof(said[0]), "%s", host); else fresh = false;
+        pthread_mutex_unlock(&lk);
+        if (fresh) tl_log_line("net: %s is an ad or analytics server: not looked up", host);
+        return true;
+    }
+    return false;
+}
 static int b_getaddrinfo(const char *node, const char *service, const guest_addrinfo *gh, guest_addrinfo **res)
 {
+    if (tl_net_blocked_host(node)) return 8;                       /* EAI_NONAME, at once */
     struct addrinfo hints, *dres = NULL, *hp = NULL;
     if (gh) {
         memset(&hints, 0, sizeof(hints));

@@ -119,7 +119,11 @@ void tl_jni_alloc_sites(char *out, size_t outn)
 
 static void alloc_note(tl_jclass *c, uint64_t bytes, int count)
 {
-    site_note(c, bytes, count);
+    /* Where an object was made takes a walk up the Java stack and a lock every process shares: done for every object, a game
+     * making a million a second (Arkham Origins' Google Play dialog) spent a core on it. One object in 16 is placed, standing for
+     * 16: the sites that matter make thousands. The counts by class stay exact. */
+    static _Thread_local unsigned tick;
+    if ((++tick & 15) == 0) site_note(c, bytes * 16, count * 16);
     atomic_fetch_add_explicit(&g_alloc_n, (uint64_t)count, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_alloc_b, bytes, memory_order_relaxed);
     uintptr_t h = ((uintptr_t)c >> 4) * 0x9E3779B1u;
