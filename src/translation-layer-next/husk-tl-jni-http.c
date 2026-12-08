@@ -82,6 +82,17 @@ static void UWR_init(tl_jcall *c)
     u->url = strdup(S(c->args[3].l));
     u->timeout_ms = c->args[5].i;
 }
+/* Unity 2017.4 (the Call of Mini games): (long nativeRequest, String method, Map headers, String url, int timeoutMs). Without it
+ * the request ran with no URL and no native pointer, and the engine saw an empty success instead of an error. */
+static void UWR_init5(tl_jcall *c)
+{
+    uwr *u = U(c->self);
+    u->ptr = c->args[0].j;
+    u->method = strdup(S(c->args[1].l));
+    u->headers = c->args[2].l ? tl_jni_ref(c->args[2].l) : NULL;
+    u->url = strdup(S(c->args[3].l));
+    u->timeout_ms = c->args[4].i;
+}
 static void UWR_setup(tl_jcall *c)
 {
     uwr *u = U(c->self);
@@ -177,6 +188,7 @@ static const tl_jhle k_hle[] = {
     M_("java/util/Map", "size", "()I", Map_size), M_("java/util/Map", "isEmpty", "()Z", Map_isEmpty),
     M_("java/util/Map", "entrySet", "()Ljava/util/Set;", Map_entrySet),
     M_(CLS, "<init>", "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;ZI)V", UWR_init),
+    M_(CLS, "<init>", "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;I)V", UWR_init5),
     M_(CLS, "setupTransferSettings", "(JZZ)V", UWR_setup),
     M_(CLS, "run", "()V", UWR_run),
     M_(CLS, "clearCookieCache", "(Ljava/lang/String;Ljava/lang/String;)V", Noop),

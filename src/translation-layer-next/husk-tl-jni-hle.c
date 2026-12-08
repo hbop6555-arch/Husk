@@ -36,6 +36,7 @@ static struct {
     char version_name[64];
     int version_code;
     jobj *activity, *resources, *assets, *appinfo, *pm, *display, *metrics, *config, *window, *wm, *looper, *handler;
+    jobj *meta;   /* ApplicationInfo.metaData: the manifest's <meta-data> */
 } H;
 
 static jvalue vl(void *p) { jvalue v; v.j = 0; v.l = p; return v; }
@@ -1003,11 +1004,20 @@ static const char *intent_extra(const char *key)
 }
 static void Intent_getExtras(tl_jcall *c) { c->ret = vl(g_nextras ? make("android/os/Bundle") : NULL); }
 static void Intent_getStringExtra(tl_jcall *c) { const char *v = intent_extra(S(c->args[0].l)); c->ret = vl(v ? STR(v) : NULL); }
-static void Bundle_containsKey(tl_jcall *c) { c->ret = vz(intent_extra(S(c->args[0].l)) != NULL); }
-static void Bundle_getString(tl_jcall *c) { const char *v = intent_extra(S(c->args[0].l)); c->ret = vl(v ? STR(v) : NULL); }
+/* A Bundle is the intent's extras, or ApplicationInfo.metaData (H.meta), which answers from the manifest: Unity reads
+ * unity.build-id there and mounts an expansion file (OBB) only when its assets/<build-id> matches -- without it, Call of Mini
+ * Zombies 2 and Dino Hunter ran with none of their scenes (a black screen; Resources.Load("GameConfig") was null). Only
+ * strings: getBoolean still answers false, as every Unity game here has been given so far. */
+static const char *bundle_str(const tl_jcall *c, const char *key)
+{
+    if (H.meta && c->self == H.meta) return tl_hle_manifest_meta(key);
+    return intent_extra(key);
+}
+static void Bundle_containsKey(tl_jcall *c) { c->ret = vz(bundle_str(c, S(c->args[0].l)) != NULL); }
+static void Bundle_getString(tl_jcall *c) { const char *v = bundle_str(c, S(c->args[0].l)); c->ret = vl(v ? STR(v) : NULL); }
 static void Bundle_getString_or(tl_jcall *c)
 {
-    const char *v = intent_extra(S(c->args[0].l));
+    const char *v = bundle_str(c, S(c->args[0].l));
     c->ret = vl(v ? STR(v) : c->args[1].l ? tl_jni_ref(c->args[1].l) : NULL);
 }
 static void Intent_init_action(tl_jcall *c) { tl_jni_set_field(c->self, "action", "Ljava/lang/String;", vl(c->args[0].l)); }
@@ -1531,6 +1541,9 @@ void tl_jni_hle_install(void)
     set_str(H.appinfo, "nativeLibraryDir", H.native_lib); set_str(H.appinfo, "dataDir", H.data);
     set_str(H.appinfo, "packageName", H.pkg); set_int(H.appinfo, "flags", 0x8000 /* FLAG_HAS_CODE */);
     set_int(H.appinfo, "targetSdkVersion", 36); set_int(H.appinfo, "minSdkVersion", 24);
+    H.meta = make("android/os/Bundle");
+    tl_jni_set_field(H.appinfo, "metaData", "Landroid/os/Bundle;", vl(H.meta));
+    { const char *bid = tl_hle_manifest_meta("unity.build-id"); if (bid) tl_log_line("unity: the manifest's build id is %s (an expansion file must carry assets/%s)", bid, bid); }
     /* A Google Play install's split APKs (64-bit libraries, asset packs): where Unity finds its data when it is in a pack. */
     int nsplit = 0;
     while (tl_ld_queued_split(nsplit)) nsplit++;
