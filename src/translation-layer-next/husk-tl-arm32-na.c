@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "husk-tl-arm32.h"
 #include "husk-tl-arm32-x.h"
@@ -476,12 +477,64 @@ static void after_mediaplayer_prepare(jobj *self, const jvalue *args)
     if (tl_jni_pending()) tl_jni_clear();
 }
 
+/* After MediaPlayer.setDataSource(descriptor ...): Android's player keeps a copy of the descriptor, so the usual
+ *     player.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength()); afd.close(); player.prepare();
+ * works there. The 3.4 framework keeps the descriptor's number (mFd) and reads the file in prepare(), by which time the
+ * number is closed or names another file: Batman: Arkham City Lockdown's music and every sound it plays through a
+ * MediaPlayer failed with "AudioToolbox cannot read this file" (the bytes were not its Ogg file's). The player gets a
+ * copy of its own here, closed when it is reset or released (release() calls reset()), or given another source. */
+#define NMPFD 64
+static struct { jobj *player; int fd; } g_mpfd[NMPFD];
+static unsigned g_mpfd_next;
+static pthread_mutex_t g_mpfd_lk = PTHREAD_MUTEX_INITIALIZER;
+static void mpfd_drop(jobj *player)      /* g_mpfd_lk held */
+{
+    for (int i = 0; i < NMPFD; i++)
+        if (g_mpfd[i].player == player) { close(g_mpfd[i].fd); g_mpfd[i].player = NULL; }
+}
+static void after_mediaplayer_source(jobj *self, const jvalue *args)
+{
+    (void)args;
+    if (!self) return;
+    jvalue v = tl_jni_get_field(self, "mFd", "I");
+    if (tl_jni_pending()) { tl_jni_clear(); return; }
+    pthread_mutex_lock(&g_mpfd_lk);
+    bool ours = false;
+    for (int i = 0; i < NMPFD; i++) if (g_mpfd[i].player == self && g_mpfd[i].fd == v.i) ours = true;   /* the nested call's */
+    int d = ours || v.i < 0 ? -1 : dup(v.i);
+    if (d >= 0) {
+        mpfd_drop(self);
+        int at = -1;
+        for (int i = 0; i < NMPFD && at < 0; i++) if (!g_mpfd[i].player) at = i;
+        if (at < 0) { at = (int)(g_mpfd_next++ % NMPFD); close(g_mpfd[at].fd); }     /* 64 players with a source at once */
+        g_mpfd[at].player = self; g_mpfd[at].fd = d;
+    }
+    pthread_mutex_unlock(&g_mpfd_lk);
+    if (d < 0) return;
+    jvalue nv; nv.j = 0; nv.i = d;
+    tl_jni_set_field(self, "mFd", "I", nv);
+    if (tl_jni_pending()) tl_jni_clear();
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) == 0) tl_log_line("javaapp: MediaPlayer keeps its own copy of a descriptor it is given, as on Android");
+}
+static void after_mediaplayer_reset(jobj *self, const jvalue *args)
+{
+    (void)args;
+    if (!self) return;
+    pthread_mutex_lock(&g_mpfd_lk);
+    mpfd_drop(self);
+    pthread_mutex_unlock(&g_mpfd_lk);
+}
+
 /* Run after a Java method returns (husk-tl-dvm.c): Activity.onCreate(Bundle), for the above; NexusFont diagnostics. */
 dvm_post_fn dvm_post_hook(const char *cls, const char *name, const char *sig)
 {
     if (!strcmp(cls, "android/view/View") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_view_clinit;
     if (!strcmp(cls, "javax/microedition/khronos/egl/EGL10") && !strcmp(name, "<clinit>") && !strcmp(sig, "()V")) return after_egl10_clinit;
     if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "prepare") && !strcmp(sig, "()V")) return after_mediaplayer_prepare;
+    if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "setDataSource")
+        && (!strcmp(sig, "(Ljava/io/FileDescriptor;JJ)V") || !strcmp(sig, "(Landroid/content/res/AssetFileDescriptor;)V"))) return after_mediaplayer_source;
+    if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "reset") && !strcmp(sig, "()V")) return after_mediaplayer_reset;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "onCreate") && !strcmp(sig, "(Landroid/os/Bundle;)V")) return after_activity_create;
     if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "huskResume") && !strcmp(sig, "()V")) return after_activity_resume;
     if (!strcmp(cls, "com/gamevil/nexus2/NexusFont") && !strcmp(name, "GFA_DrawText") && !strcmp(sig, "(FFIF)[F")) return after_nexus_drawtext;

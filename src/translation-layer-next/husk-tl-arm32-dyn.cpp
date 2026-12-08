@@ -12,9 +12,17 @@
  * into Java that calls a native method, pthread_once, a sort comparator), so each host thread
  * keeps one Jit per call depth. Each Jit has its own code cache taken from the JIT region, which is never given back, so
  * a thread's Jits outlive it and serve the next thread (see Pool).
+ *
+ * A code cache that fills is emptied and the code compiled again as it is met. Dynarmic did that on the spot, in the
+ * middle of a run, which left the run's table of return addresses pointing into code that was about to be overwritten;
+ * scripts/build_dynarmic_ios.sh makes it ask here first (husk_dynarmic_cache_full), and the cache is emptied between two
+ * runs instead. A Jit whose cache fills again within two minutes is running more code than fits (Unreal Engine 3's game
+ * thread: Batman: Arkham Origins ran its menu at 50 frames a second and its first fight at a crawl, compiling the same
+ * code over and over); it is replaced by one with a cache four times the size, up to Dynarmic's 128 MiB.
  */
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -73,12 +81,18 @@ namespace {
 
 constexpr std::size_t kMaxJits = 64;
 constexpr std::size_t kCodeCache = (std::size_t)24 << 20;
+constexpr std::size_t kCodeCacheMax = (std::size_t)128 << 20;     /* Dynarmic's arm64 backend takes no more */
+constexpr std::size_t kRegionReserve = (std::size_t)48 << 20;     /* of the JIT region, left for the Jits of threads to come */
+constexpr std::uint64_t kRefillMs = 120000;                       /* a cache that fills again this soon is too small */
 constexpr std::uint32_t kPage = 4096;
 
 using PageTable = std::array<std::uint8_t *, A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>;
 
 std::uint8_t *g_mem;
 std::uint32_t g_size;
+/* a second block of guest memory (a32dyn_extend), not next to the first */
+std::atomic<std::uint8_t *> g_mem2{nullptr};
+std::uint32_t g_base2, g_size2;
 a32dyn_svc_fn g_svc;
 /* Linux's kernel user helpers, the page at 0xffff0000 every 32-bit ARM process has: ARMv5 code (armeabi) has no
  * atomic instructions, so gnustl, gabi++ and bionic's own atomics call __kuser_cmpxchg (0xffff0fc0) and friends there.
@@ -116,6 +130,11 @@ struct Env final : A32::UserCallbacks {
     a32dyn_cpu *cpu = nullptr;
     std::size_t id = 0;
     unsigned gen = 0;
+    std::size_t cache = 0;          /* the size of its code cache */
+    std::uint64_t filled_at = 0;    /* when its cache last filled (ms), 0 = never */
+    unsigned fills = 0;
+    bool pending = false;           /* its cache is full and the run has been asked to stop for it */
+    bool grow = false;              /* ... to move to a bigger cache (a32dyn_run does it) */
     ~Env()
     {
         jit.reset();
@@ -128,6 +147,8 @@ struct Env final : A32::UserCallbacks {
     std::uint8_t *at(std::uint32_t a, std::uint32_t n)
     {
         if ((std::uint64_t)a + n <= g_size) return g_mem + a;
+        if (std::uint8_t *m2 = g_mem2.load(std::memory_order_acquire); m2 && a >= g_base2 && (std::uint64_t)(a - g_base2) + n <= g_size2)
+            return m2 + (a - g_base2);
         if (a >= kKuser && (std::uint64_t)a + n <= (std::uint64_t)kKuser + sizeof(g_kuser)) return g_kuser + (a - kKuser);
         return nullptr;
     }
@@ -241,6 +262,7 @@ class HuskCoproc final : public A32::Coprocessor {
 
 public:
     void new_thread() { tpidrurw = 0; }      /* a reused Jit's next thread starts with its own, as a new one did */
+    void take(const HuskCoproc &o) { tpidrurw = o.tpidrurw; tpidruro = o.tpidruro; }   /* the thread moves to this Jit */
     std::optional<Callback> CompileInternalOperation(bool, unsigned, R, R, R, unsigned) override { return none(); }
     CallbackOrAccessOneWord CompileSendOneWord(bool two, unsigned opc1, R CRn, R CRm, unsigned opc2) override
     {
@@ -282,6 +304,98 @@ struct Pool {
 };
 thread_local Pool t_pool;
 thread_local std::size_t t_depth;
+thread_local Env *t_running;        /* the Env whose Jit this thread is inside (innermost), for husk_dynarmic_cache_full */
+
+std::uint64_t now_ms()
+{
+    return (std::uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/* A new Jit with a code cache of the given size, or nothing (no processor id left, or no JIT memory). */
+std::unique_ptr<Env> make_env(std::size_t cache, bool *no_memory)
+{
+    if (no_memory) *no_memory = false;
+    std::size_t id = kMaxJits;
+    {
+        std::lock_guard<std::mutex> g(g_ids_lk);
+        if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
+    }
+    if (id == kMaxJits) id = g_next_id.fetch_add(1);
+    if (id >= kMaxJits) {
+        tl_log_line("a32dyn: more than %zu guest call stacks at once", kMaxJits);
+        return nullptr;
+    }
+    auto e = std::make_unique<Env>();
+    e->id = id;
+    e->gen = g_gen.load();
+    e->cache = cache;
+    A32::UserConfig conf;
+    conf.callbacks = e.get();
+    conf.processor_id = id;
+    conf.global_monitor = g_monitor;
+    conf.page_table = g_pt;
+    conf.arch_version = A32::ArchVersion::v7;
+    conf.define_unpredictable_behaviour = true;
+    conf.enable_cycle_counting = false;
+    conf.code_cache_size = cache;
+    {
+        /* one per Jit: the thread ID registers are per thread, and the code compiled for them holds their address */
+        auto cp = std::make_shared<HuskCoproc>();
+        conf.coprocessors[14] = cp;
+        conf.coprocessors[15] = cp;
+        e->cp = cp;
+    }
+    try {
+        e->jit = std::make_unique<A32::Jit>(conf);
+    } catch (...) {
+        if (no_memory) *no_memory = true;
+        return nullptr;             /* ~Env gives the id back */
+    }
+    return e;
+}
+
+/* The Jit at this depth of the calling thread filled its cache twice in a short time: one with a bigger cache takes its
+ * place, and carries on from the same registers when the guest call is under way (live). The old one goes to the idle
+ * pool for a thread with less code. When there is no room for a bigger one, the old one starts over, as before. */
+Env *grown(Env *old, std::size_t depth, bool live)
+{
+    old->grow = false;
+    old->jit->ClearHalt(HaltReason::UserDefined2);
+    std::size_t want = old->cache * 4 > kCodeCacheMax ? kCodeCacheMax : old->cache * 4;
+    std::size_t size = tl_xmem_size(), used = tl_xmem_used(), room = size > used ? size - used : 0;
+    while (want > old->cache && want + kRegionReserve > room) want /= 2;
+    std::unique_ptr<Env> n;
+    if (want > old->cache && depth < t_pool.v.size() && t_pool.v[depth].get() == old) n = make_env(want, nullptr);
+    if (!n) {
+        tl_log_line("a32dyn: Jit %zu: no room for a bigger code cache than its %zu MiB (%zu of %zu MiB of the JIT region used): starting it over",
+                    old->id, old->cache >> 20, used >> 20, size >> 20);
+        old->jit->ClearCache();
+        return old;
+    }
+    n->cpu = old->cpu;
+    n->gen = old->gen;
+    n->cp->take(*old->cp);
+    if (live) {
+        n->jit->Regs() = old->jit->Regs();
+        n->jit->ExtRegs() = old->jit->ExtRegs();
+        n->jit->SetCpsr(old->jit->Cpsr());
+        n->jit->SetFpscr(old->jit->Fpscr());
+    }
+    tl_log_line("a32dyn: Jit %zu (thread depth %zu) takes over from Jit %zu with a %zu MiB code cache, was %zu MiB (%zu of %zu MiB of the JIT region used)",
+                n->id, depth, old->id, n->cache >> 20, old->cache >> 20, tl_xmem_used() >> 20, size >> 20);
+    std::unique_ptr<Env> o = std::move(t_pool.v[depth]);
+    t_pool.v[depth] = std::move(n);
+    o->cpu = nullptr;
+    o->done = false;
+    o->pending = false;
+    o->filled_at = 0;
+    o->jit->ClearCache();           /* empty for the thread that takes it next (done as its next run begins) */
+    {
+        std::lock_guard<std::mutex> g(g_idle_lk);
+        g_idle->push_back(std::move(o));
+    }
+    return t_pool.v[depth].get();
+}
 
 Env *env_for_depth(std::size_t depth)
 {
@@ -298,49 +412,49 @@ Env *env_for_depth(std::size_t depth)
             t_pool.v.push_back(std::move(old));
             continue;
         }
-        std::size_t id = kMaxJits;
-        {
-            std::lock_guard<std::mutex> g(g_ids_lk);
-            if (!g_free_ids.empty()) { id = g_free_ids.back(); g_free_ids.pop_back(); }
-        }
-        if (id == kMaxJits) id = g_next_id.fetch_add(1);
-        if (id >= kMaxJits) {
-            tl_log_line("a32dyn: more than %zu guest call stacks at once", kMaxJits);
+        bool no_memory = false;
+        std::unique_ptr<Env> e = make_env(kCodeCache, &no_memory);
+        if (!e) {
+            if (no_memory) {
+                tl_log_line("a32dyn: could not create a Jit (no JIT memory?)");
+                g_broken = true;
+            }
             return nullptr;
         }
-        auto e = std::make_unique<Env>();
-        e->id = id;
-        e->gen = g_gen.load();
-        A32::UserConfig conf;
-        conf.callbacks = e.get();
-        conf.processor_id = id;
-        conf.global_monitor = g_monitor;
-        conf.page_table = g_pt;
-        conf.arch_version = A32::ArchVersion::v7;
-        conf.define_unpredictable_behaviour = true;
-        conf.enable_cycle_counting = false;
-        conf.code_cache_size = kCodeCache;
-        {
-            /* one per Jit: the thread ID registers are per thread, and the code compiled for them holds their address */
-            auto cp = std::make_shared<HuskCoproc>();
-            conf.coprocessors[14] = cp;
-            conf.coprocessors[15] = cp;
-            e->cp = cp;
-        }
-        try {
-            e->jit = std::make_unique<A32::Jit>(conf);
-        } catch (...) {
-            tl_log_line("a32dyn: could not create a Jit (no JIT memory?)");
-            g_broken = true;
-            return nullptr;
-        }
-        tl_log_line("a32dyn: Jit %zu ready (thread depth %zu)", id, t_pool.v.size());
+        tl_log_line("a32dyn: Jit %zu ready (thread depth %zu)", e->id, t_pool.v.size());
         t_pool.v.push_back(std::move(e));
     }
     return t_pool.v[depth].get();
 }
 
 }  // namespace
+
+/* Dynarmic, about to compile a block with less than 1 MiB of its code cache left (scripts/build_dynarmic_ios.sh puts the
+ * call in AddressSpace::Emit). True: the block goes into what is left, and the run in progress has been asked to stop,
+ * after which the cache is emptied (or the Jit replaced by a bigger one) before the guest goes on. Every block compiled
+ * comes after a check of that request, so one more block is all that follows. False: Dynarmic empties the cache now, as
+ * it always did (no Jit of ours is running, or what is left is too little to wait in). */
+extern "C" bool husk_dynarmic_cache_full(const void *rx, std::size_t remaining)
+{
+    (void)rx;
+    Env *e = t_running;
+    if (!e || !e->jit || remaining < ((std::size_t)192 << 10)) return false;
+    if (e->pending) return true;
+    e->pending = true;
+    std::uint64_t now = now_ms();
+    bool again = e->filled_at != 0 && now - e->filled_at < kRefillMs;
+    e->filled_at = now;
+    e->fills++;
+    if (again && e->cache < kCodeCacheMax) {
+        e->grow = true;
+        e->jit->HaltExecution(HaltReason::UserDefined2);
+    } else {
+        e->jit->ClearCache();       /* asks the run to stop; the cache is emptied as the run returns */
+    }
+    tl_log_line("a32dyn: Jit %zu's %zu MiB of translated code is full (time %u)%s", e->id, e->cache >> 20, e->fills,
+                e->grow ? ", again within two minutes: it moves to a bigger cache" : ": compiling afresh");
+    return true;
+}
 
 /* ------------------------------------------------------------------ C API */
 
@@ -359,6 +473,16 @@ extern "C" void a32dyn_init(std::uint8_t *mem, std::uint32_t size, a32dyn_svc_fn
     });
 }
 
+extern "C" void a32dyn_extend(std::uint8_t *mem, std::uint32_t va, std::uint32_t size)
+{
+    if (!g_pt || !mem || (va % kPage) || (std::uint64_t)va + size > ((std::uint64_t)1 << 32)) return;
+    g_base2 = va;
+    g_size2 = size;
+    g_mem2.store(mem, std::memory_order_release);
+    for (std::uint32_t p = 0; p < size / kPage; p++) (*g_pt)[va / kPage + p] = mem + (std::size_t)p * kPage;
+    tl_log_line("a32dyn: guest memory extended by %u MiB at %#x", size >> 20, va);
+}
+
 extern "C" void a32dyn_new_session(void)
 {
     g_gen.fetch_add(1);
@@ -374,11 +498,14 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     if (!a32dyn_ready()) return false;
     Env *e = env_for_depth(t_depth);
     if (!e) return false;
-    if (unsigned g = g_gen.load(); e->gen != g) { e->jit->ClearCache(); e->jit->Reset(); e->gen = g; }
+    if (e->grow) e = grown(e, t_depth, false);      /* its last call ended as its cache filled */
+    if (unsigned g = g_gen.load(); e->gen != g) { e->jit->ClearCache(); e->jit->Reset(); e->gen = g; e->filled_at = 0; }
 
-    auto &R = e->jit->Regs();
-    for (int i = 0; i < 16; i++) R[i] = cpu->r[i];
-    R[15] &= ~1u;
+    {
+        auto &R = e->jit->Regs();
+        for (int i = 0; i < 16; i++) R[i] = cpu->r[i];
+        R[15] &= ~1u;
+    }
     e->jit->SetCpsr((cpu->cpsr & 0xF0000020u) | 0x10u); /* user mode; NZCV and T from the caller */
     e->jit->SetFpscr(cpu->fpscr);
     {
@@ -389,16 +516,23 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     e->done = false;
     e->jit->ClearHalt(HaltReason::UserDefined1);
 
+    const std::size_t depth = t_depth;
     t_depth++;
     for (;;) {
+        Env *outer = t_running;
+        t_running = e;
         HaltReason hr = e->jit->Run();
+        t_running = outer;
+        e->pending = false;         /* a full cache was emptied as the run returned, or grow is set */
         if (e->done) break;
-        if ((std::uint32_t)hr & (std::uint32_t)HaltReason::CacheInvalidation) continue;
-        tl_log_line("a32dyn: guest stopped (reason %#x) at pc %#x", (unsigned)hr, R[15]);
+        if (e->grow) { e = grown(e, depth, true); continue; }
+        if ((std::uint32_t)hr & ((std::uint32_t)HaltReason::CacheInvalidation | (std::uint32_t)HaltReason::UserDefined2)) continue;
+        tl_log_line("a32dyn: guest stopped (reason %#x) at pc %#x", (unsigned)hr, e->jit->Regs()[15]);
         break;
     }
     t_depth--;
 
+    auto &R = e->jit->Regs();
     for (int i = 0; i < 16; i++) cpu->r[i] = R[i];
     cpu->cpsr = e->jit->Cpsr();
     cpu->fpscr = e->jit->Fpscr();

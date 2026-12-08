@@ -66,6 +66,7 @@ bool  tl_bionic_is_system_lib(const char *soname);
 bool  tl_mm_address_space_short(void);
 /* The address space mapped outside the shared system libraries; *guest (if given): the guest's own anonymous part. */
 size_t tl_mm_address_space_used(size_t *guest);
+void tl_mm_address_space_report(void);      /* the log gets what it is made of */
 
 /* ----------------------------------------------------------------- errno */
 

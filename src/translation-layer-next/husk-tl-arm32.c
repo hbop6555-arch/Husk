@@ -50,6 +50,11 @@ void husk_release_unused_compressed_heap(void);   /* husk-tl-bionic-io.c */
 #define JNI_ENV  0x0F800000u
 #define JNI_VM   0x0F810000u
 #define SENTINEL 0x0FFF0000u
+/* A second stretch of heap above the first 256 MiB, a block of its own made when the first is used up (Batman: Arkham City
+ * Lockdown ended itself as "low on memory" once 239 MiB were handed out). Made only when needed: it is address space, and a
+ * sideloaded Husk has about 8 GiB of that. Guest addresses in it are GHI_BASE up; nothing straddles the two blocks. */
+#define GHI_BASE 0x10000000u
+#define GHI_SIZE (512u << 20)
 #define MAX_IMP  1024
 /* Slots past the imports: the JavaVM's functions (VM_SLOT + vtable index 3..7) and the JNIEnv's
  * (JNI_SLOT + vtable index). They used to start at 199/200, inside the import range, so a library
@@ -69,6 +74,9 @@ typedef a32dyn_cpu a32_cpu;   /* NZCV in cpsr 31..28, T in bit 5; the layout hus
 static uint8_t *Gmem;
 static size_t Gcap;
 static uint32_t Gheap;
+static uint8_t *_Atomic Ghi;        /* the second stretch's block, NULL until it is needed */
+static uint32_t Ghi_top;            /* the next free address in it (Gtab_lk) */
+static bool Ghi_failed;
 /* One register file per host thread: on Dynarmic guest threads run at once. */
 static _Thread_local a32_cpu CPU;
 static pthread_mutex_t Glk = PTHREAD_MUTEX_INITIALIZER;
@@ -107,9 +115,20 @@ static _Thread_local uint32_t Glast_r1;   /* r1 after a32_call_inner: the high w
 
 static uint8_t *host(uint32_t va)
 {
-    if (!Gmem || va >= Gcap) return NULL;
-    return Gmem + va;
+    if (Gmem && va < Gcap) return Gmem + va;
+    if (va - GHI_BASE < GHI_SIZE) { uint8_t *hi = atomic_load_explicit(&Ghi, memory_order_acquire); if (hi) return hi + (va - GHI_BASE); }
+    return NULL;
 }
+/* A host pointer into guest memory as its guest address (0 when it is not one). */
+uint32_t tl_a32_guest_of(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    if (Gmem && a >= (uintptr_t)Gmem && a < (uintptr_t)Gmem + Gcap) return (uint32_t)(a - (uintptr_t)Gmem);
+    uint8_t *hi = atomic_load_explicit(&Ghi, memory_order_acquire);
+    if (hi && a >= (uintptr_t)hi && a < (uintptr_t)hi + GHI_SIZE) return GHI_BASE + (uint32_t)(a - (uintptr_t)hi);
+    return 0;
+}
+static bool sp_ok(uint32_t sp) { return (sp >= GHEAP && sp <= GSTACK) || sp - GHI_BASE <= GHI_SIZE; }
 
 static uint32_t halloc(uint32_t n)
 {
@@ -117,6 +136,22 @@ static uint32_t halloc(uint32_t n)
     uint32_t p = 0;
     pthread_mutex_lock(&Gtab_lk);
     if (Gheap + n < IMP_BASE) { p = Gheap; Gheap += n; }
+    else if (Gmem && n <= GHI_SIZE) {
+        if (!Ghi && !Ghi_failed) {
+            uint8_t *hi = calloc(1, GHI_SIZE);       /* zero pages, taken as they are touched */
+            if (hi) {
+                a32dyn_extend(hi, GHI_BASE, GHI_SIZE);
+                Ghi_top = GHI_BASE;
+                atomic_store_explicit(&Ghi, hi, memory_order_release);
+                tl_log_line("a32: the first %u MiB of guest heap are used up: a second stretch of %u MiB at %#x",
+                            (IMP_BASE - GHEAP) >> 20, GHI_SIZE >> 20, GHI_BASE);
+            } else {
+                Ghi_failed = true;
+                tl_log_line("a32: no host memory for a second stretch of guest heap");
+            }
+        }
+        if (Ghi && n <= GHI_BASE + GHI_SIZE - Ghi_top) { p = Ghi_top; Ghi_top += n; }
+    }
     pthread_mutex_unlock(&Gtab_lk);
     return p;
 }
@@ -1957,6 +1992,7 @@ static void fz_where(uint64_t a)
         tw(" ("); tw(Gfz_img[i].name); tw(" +"); tw_hex64(a - Gfz_img[i].lo); tw(")"); return;
     }
     if (Gmem && a >= (uintptr_t)Gmem && a < (uintptr_t)Gmem + Gcap) { tw(" (guest memory)"); return; }
+    { uint8_t *hi = atomic_load_explicit(&Ghi, memory_order_acquire); if (hi && a >= (uintptr_t)hi && a < (uintptr_t)hi + GHI_SIZE) { tw(" (guest memory, second stretch)"); return; } }
 }
 static bool fz_read(uint64_t at, void *out, size_t n)
 {
@@ -2651,13 +2687,46 @@ static int exec_thumb(void)
     return 1;
 }
 
-/* Each host thread that runs guest code gets its own 1 MiB guest stack (they all used GSTACK). */
+/* Each host thread that runs guest code gets its own guest stack (they all used GSTACK): 1 MiB, or what the game asked
+ * pthread_create for when that is more. A thread that ends hands its stack to the next one: the guest heap only ever
+ * grows, and a game that starts a thread per request (Football Heroes Online, and every Java thread that calls a native
+ * method) used a MiB of it for each. */
+typedef struct { uint32_t base, size; } gstk;
 static _Thread_local uint32_t Gstack_top;
+static _Thread_local uint32_t Gstack_want;
+#define NGSTK 256
+static gstk Gstk_free[NGSTK];
+static int nGstk_free;              /* Gtab_lk */
+static pthread_key_t Gstk_key;
+static pthread_once_t Gstk_once = PTHREAD_ONCE_INIT;
+static void gstk_release(void *p)   /* the thread is ending: no guest code runs on it any more */
+{
+    gstk *s = p;
+    pthread_mutex_lock(&Gtab_lk);
+    if (nGstk_free < NGSTK) Gstk_free[nGstk_free++] = *s;
+    pthread_mutex_unlock(&Gtab_lk);
+    free(s);
+}
+static void gstk_key_make(void) { pthread_key_create(&Gstk_key, gstk_release); }
+/* The stack size the calling thread's guest code was promised (pthread_attr_setstacksize), before it first runs any. */
+void tl_a32_thread_stack_size(uint32_t n) { Gstack_want = n; }
 static uint32_t thread_stack(void)
 {
     if (!Gstack_top) {
-        uint32_t b = halloc(1u << 20);
-        Gstack_top = b ? b + (1u << 20) - 64u : GSTACK;
+        uint32_t want = Gstack_want < (1u << 20) ? (1u << 20) : Gstack_want > (16u << 20) ? (16u << 20) : (Gstack_want + 0xFFFFu) & ~0xFFFFu;
+        uint32_t b = 0, size = want;
+        pthread_mutex_lock(&Gtab_lk);
+        int best = -1;
+        for (int i = 0; i < nGstk_free; i++)
+            if (Gstk_free[i].size >= want && (best < 0 || Gstk_free[i].size < Gstk_free[best].size)) best = i;
+        if (best >= 0) { b = Gstk_free[best].base; size = Gstk_free[best].size; Gstk_free[best] = Gstk_free[--nGstk_free]; }
+        pthread_mutex_unlock(&Gtab_lk);
+        if (!b) b = halloc(size);
+        if (!b) return GSTACK;          /* no guest memory left: the shared one, and ask again next time */
+        Gstack_top = b + size - 64u;
+        pthread_once(&Gstk_once, gstk_key_make);
+        gstk *s = malloc(sizeof(*s));
+        if (s) { s->base = b; s->size = size; pthread_setspecific(Gstk_key, s); }
     }
     return Gstack_top;
 }
@@ -2671,7 +2740,7 @@ static int32_t a32_call_inner(uint32_t pc, uint32_t r0, uint32_t r1, uint32_t r2
     memcpy(dsave, CPU.d, sizeof(dsave));
     memset(CPU.r, 0, sizeof(CPU.r));
     CPU.r[0] = r0; CPU.r[1] = r1; CPU.r[2] = r2; CPU.r[3] = r3;
-    CPU.r[R_SP] = (sp >= GHEAP && sp <= GSTACK) ? sp : thread_stack();
+    CPU.r[R_SP] = sp_ok(sp) ? sp : thread_stack();
     CPU.r[R_LR] = SENTINEL;
     CPU.r[R_PC] = pc & ~1u;
     CPU.cpsr = (pc & 1) ? 0x20 : 0;
@@ -2763,7 +2832,7 @@ bool tl_a32_jni_native(void *fn, dvm_method *m, jobj *self, const jvalue *params
     }
     /* arguments past r3 go on this thread's guest stack, where the callee's sp will be */
     uint32_t save_sp = CPU.r[R_SP];
-    uint32_t base = (save_sp >= GHEAP && save_sp <= GSTACK) ? save_sp : thread_stack();
+    uint32_t base = sp_ok(save_sp) ? save_sp : thread_stack();
     uint32_t sp = (base - 64u - (uint32_t)ne * 4u) & ~7u;
     for (int i = 0; i < ne; i++) store32(sp + (uint32_t)i * 4u, extra[i]);
     CPU.r[R_SP] = sp;

@@ -29,6 +29,9 @@ typedef bool (*a32dyn_svc_fn)(uint32_t swi);
 /* Guest memory is [mem, mem + size), flat. Safe to call more than once. */
 void a32dyn_init(uint8_t *mem, uint32_t size, a32dyn_svc_fn svc);
 
+/* More guest memory, a block of its own: [mem, mem + size) is guest [va, va + size). After a32dyn_init. */
+void a32dyn_extend(uint8_t *mem, uint32_t va, uint32_t size);
+
 /* Whether Dynarmic can run code here (it has guest memory and JIT memory). */
 bool a32dyn_ready(void);
 

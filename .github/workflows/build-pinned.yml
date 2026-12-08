@@ -90,7 +90,7 @@ jobs:
           perl -0pi -e 's#(\[ -d "\$APP" \] \|\| \{)#rsync -a /tmp/official/Payload/Husk.app/android-system/ "\$APP/android-system/"\necho "==> android-system: \$(find "\$APP/android-system" -type f | wc -l) files"\n$1#' scripts/package_ipa.sh
           grep -n 'android-system' scripts/package_ipa.sh
           # Dynarmic, the 32-bit CPU (cached with the other dependencies once built)
-          [ -f build/ios-arm64/lib/.dynarmic-v2 ] || bash scripts/build_dynarmic_ios.sh 2>&1 | tee build/dynarmic.log
+          [ -f build/ios-arm64/lib/.dynarmic-v3 ] || bash scripts/build_dynarmic_ios.sh 2>&1 | tee build/dynarmic.log
           ./scripts/ci_build.sh build/Husk.ipa 2>&1 | tee build/ci.log
       - name: Save built dependencies
         if: always()

@@ -2,12 +2,13 @@
 # Dynarmic (azahar-emu/dynarmic, 0BSD): an ARM32 JIT (A32, Thumb-2, VFP, NEON) for the translation
 # layer's 32-bit games (src/translation-layer-next/husk-tl-arm32-dyn.cpp). Built static for iOS arm64.
 #
-# Three changes so it fits Husk, applied here:
+# Four changes so it fits Husk, applied here:
 #   - oaknut's CodeBlock takes its memory from Husk's JIT region (HUSK_XMEM): two views of the same
 #     pages, written through one and run from the other, which is the only executable memory there is
 #     on the phone. Dynarmic's code generators are told both views.
 #   - no mach exception handler on iOS (fastmem is not used; the page table is).
 #   - merryhime's repositories are gone: oaknut comes from azahar-emu's copy.
+#   - a full code cache is not emptied in the middle of a run: Husk is asked (husk_dynarmic_cache_full).
 #
 # Output: build/ios-arm64/lib/{libdynarmic,libmcl,libfmt}.a, headers in build/ios-arm64/include/dynarmic-src.
 set -euo pipefail
@@ -75,6 +76,18 @@ sub(cb, "    std::uint32_t* m_memory;\n",
 asp = "src/dynarmic/backend/arm64/address_space.cpp"
 sub(asp, "code(mem.ptr(), mem.ptr())", "code(mem.wptr(), mem.ptr())")
 sub(asp, "CodeGenerator c{mem.ptr(), mem.ptr()};", "CodeGenerator c{mem.wptr(), mem.ptr()};", every=True)
+# A full code cache was emptied on the spot, inside a run, which leaves that run's return stack buffer (set up when
+# the run starts) pointing into code about to be overwritten. Husk is asked first: it has the run stop and empties the
+# cache between runs, or moves the thread to a Jit with a bigger cache (husk-tl-arm32-dyn.cpp).
+sub(asp, "namespace Dynarmic::Backend::Arm64 {\n\nAddressSpace::AddressSpace(",
+    "extern \"C\" bool husk_dynarmic_cache_full(const void* rx, std::size_t remaining);\n\n"
+    "namespace Dynarmic::Backend::Arm64 {\n\nAddressSpace::AddressSpace(")
+sub(asp, "    if (GetRemainingSize() < 1024 * 1024) {\n        ClearCache();\n    }\n",
+    "    if (GetRemainingSize() < 1024 * 1024) {\n"
+    "        if (!husk_dynarmic_cache_full(mem.ptr(), GetRemainingSize())) {\n"
+    "            ClearCache();\n"
+    "        }\n"
+    "    }\n")
 sl = "src/dynarmic/common/spin_lock_arm64.cpp"
 sub(sl, "code{mem.ptr(), mem.ptr()}", "code{mem.wptr(), mem.ptr()}")
 # The spin lock's code block was a global, so it asked for JIT memory while the app was starting,
@@ -111,5 +124,5 @@ for lib in dynarmic mcl fmt; do
 done
 rsync -a --include='*/' --include='*.h' --include='*.hpp' --exclude='*' "$SRC/src/" "$OUT/include/dynarmic-src/"
 rsync -a --include='*/' --include='*.h' --include='*.hpp' --exclude='*' "$SRC/externals/mcl/include/" "$OUT/include/dynarmic-src/"
-touch "$OUT/lib/.dynarmic-v2"
+touch "$OUT/lib/.dynarmic-v3"
 echo "==> $(ls -lh "$OUT"/lib/libdynarmic.a | awk '{print $5}') libdynarmic.a staged to $OUT/lib"
