@@ -113,6 +113,8 @@ struct tl_lib {
     size_t n_ctr;                  /* reads of CTR_EL0 replaced by a constant */
     size_t n_svc_far, n_adr_failed;   /* svc sites with no stub in branch range (answered ENOSYS), adr sites that could not be rewritten */
     size_t n_x18, n_x18_failed;    /* sites rewritten for the reserved register, and sites that could not be */
+    struct tl_jt *jt; size_t njt;  /* while patching: the switch tables that `br x18` sites jump through (jt_find) */
+    size_t n_jt, n_jt_failed;      /* `br x18` sites given landing pads, and ones that keep the plain stub (x17 lost) */
     int state;                     /* 0 mapped, 1 relocating, 2 relocated, 3 initialising, 4 initialised */
     uint32_t n_unresolved;
     size_t n_reloc_code;           /* imported: relocations that name a code page, which a dylib maps read-only, so were not applied */
@@ -1336,6 +1338,252 @@ static unsigned pick_scratch(uint32_t used, unsigned avoid)
     return 0;
 }
 
+/*
+ * `br x18` through a switch table. The stub for `br x18` needs a register to branch through and has no way to give it
+ * back, so the stub alone leaves the target in x17 -- and a leaf function may keep a live value there: Unity's UTF-16 to
+ * UTF-8 converter (libunity, every Call of Mini game) holds its output pointer in x17 and jumped into a case that then
+ * stored into its own code (SIGBUS). Compilers reach `br x18` from a jump table:
+ *
+ *     adrp Xt, table ; add Xt, Xt, #:lo12:table      (or adr Xt, table; possibly well before, outside a loop)
+ *     cmp  Wi, #N ; b.hi default
+ *     ldrsw Xa, [Xt, Xi, lsl #2]
+ *     add  x18, Xa, Xt                                (or Xt, Xa)
+ *     br   x18
+ *
+ * Such a site's table entries are pointed at landing pads in the stub pages, one per entry, that take back the two
+ * scratch registers the stub saved below sp and branch to the case: the stub saves x16 and x17, branches through x17,
+ * and the pad restores both. The pattern is found on the instructions as the compiler left them (jt_find, before any
+ * rewrite); a site that does not match keeps the plain stub.
+ */
+struct tl_jt {
+    uint64_t site, def, table;     /* vaddrs: the br, the instruction that sets the table's base (adrp or adr), the table */
+    uint32_t lo12, count;          /* the add's immediate after an adrp; the number of entries */
+    uint8_t base, kind;            /* the base register; 0 adrp + add, 1 adr */
+};
+
+/* Whether `w` can change general-purpose register r (conservatively: an instruction this does not know counts as writing
+ * its Rd field). */
+static bool a64_may_write(uint32_t w, unsigned r)
+{
+    if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7C000000u) == 0x34000000u) return false;   /* b.cond, cbz/cbnz, tbz/tbnz */
+    if ((w & 0x7C000000u) == 0x14000000u) return (w >> 31) == 1 && r == 30;                   /* b, bl */
+    if ((w & 0xFE000000u) == 0xD6000000u) return ((w >> 21) & 0xFu) == 1 && r == 30;          /* br, blr, ret */
+    if ((w & 0x0A000000u) == 0x08000000u) {                                                   /* loads and stores */
+        unsigned rn = (w >> 5) & 31u, vec = (w >> 26) & 1u;
+        if ((w & 0x3F000000u) == 0x08000000u) {                                               /* exclusive, acquire/release */
+            if (!((w >> 22) & 1u)) return ((w >> 16) & 31u) == r && r != 31 && !((w >> 23) & 1u);   /* a store's status */
+            return (w & 31u) == r || (((w >> 21) & 1u) && ((w >> 10) & 31u) == r);
+        }
+        if ((w & 0x3A000000u) == 0x28000000u) {                                               /* pair */
+            unsigned mode = (w >> 23) & 3u;
+            if ((mode == 1 || mode == 3) && rn == r) return true;
+            if (vec || !((w >> 22) & 1u)) return false;
+            return (w & 31u) == r || ((w >> 10) & 31u) == r;
+        }
+        if ((w & 0x3B000000u) == 0x38000000u) {                                               /* one register */
+            unsigned idx = (w >> 10) & 3u;
+            bool wb = !((w >> 24) & 1u) && !((w >> 21) & 1u) && (idx == 1 || idx == 3);
+            if (wb && rn == r) return true;
+            unsigned opc = (w >> 22) & 3u;
+            if (vec || opc == 0) return false;
+            if (opc == 2 && (w >> 30) == 3) return false;                                     /* prfm */
+            return (w & 31u) == r;
+        }
+        if ((w & 0x3B000000u) == 0x18000000u) return !vec && (w & 31u) == r;                 /* ldr literal */
+        return (w & 31u) == r;
+    }
+    return (w & 31u) == r;
+}
+static bool a64_is_jump_or_call(uint32_t w)   /* b, bl, br, blr, ret */
+{
+    return (w & 0x7C000000u) == 0x14000000u || (w & 0xFE000000u) == 0xD6000000u;
+}
+/* A direct branch's target (b, b.cond, cbz/cbnz, tbz/tbnz); false for anything else. bl is left out: it comes back after itself. */
+static bool a64_branch_to(uint32_t w, uint64_t pc, uint64_t *to)
+{
+    int64_t o;
+    if ((w & 0xFC000000u) == 0x14000000u) { o = (int64_t)(w & 0x3FFFFFFu); if (o & (1 << 25)) o -= (int64_t)1 << 26; }
+    else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) { o = (int64_t)((w >> 5) & 0x7FFFFu); if (o & (1 << 18)) o -= 1 << 19; }
+    else if ((w & 0x7E000000u) == 0x36000000u) { o = (int64_t)((w >> 5) & 0x3FFFu); if (o & (1 << 13)) o -= 1 << 14; }
+    else return false;
+    *to = pc + (uint64_t)(o * 4);
+    return true;
+}
+static int64_t adr_imm(uint32_t v)
+{
+    int64_t imm = (int64_t)((((v >> 5) & 0x7FFFFu) << 2) | ((v >> 29) & 3u));
+    if (imm & 0x100000) imm -= 0x200000;
+    return imm;
+}
+
+/* The switch table behind the `br x18` at w[i] (code starting at vaddr v0, nwords long), on unpatched instructions. */
+static bool jt_find(const tl_lib *L, const uint32_t *w, size_t nwords, uint64_t v0, size_t i, struct tl_jt *out)
+{
+    /* add x18, Xa, Xt: nothing between it and the br touches x18 or leaves the straight line */
+    size_t j = 0;
+    for (size_t k = 1; k <= 32 && k <= i; k++) {
+        uint32_t v = w[i - k];
+        if ((v & 0xFFE0FC00u) == 0x8B000000u && (v & 31u) == 18) { j = i - k; break; }
+        if (a64_is_jump_or_call(v) || (v & 0xFF000010u) == 0x54000000u || (v & 0x7C000000u) == 0x34000000u || a64_may_write(v, 18)) return false;
+    }
+    if (!j) return false;
+    unsigned rn = (w[j] >> 5) & 31u, rm = (w[j] >> 16) & 31u;
+    /* ldrsw Xa, [Xt, Xi, lsl #2] (or Wi with uxtw/sxtw #2) */
+    size_t l = 0;
+    unsigned a = 0, t = 0, x = 0;
+    for (size_t k = 1; k <= 16 && k <= j; k++) {
+        uint32_t v = w[j - k];
+        unsigned opt = (v >> 13) & 7u;
+        if ((v & 0xFFE00C00u) == 0xB8A00800u && ((v >> 12) & 1u) && (opt == 2 || opt == 3 || opt == 6 || opt == 7)) {
+            unsigned va = v & 31u, vt = (v >> 5) & 31u;
+            if (va != vt && ((va == rn && vt == rm) || (va == rm && vt == rn))) { l = j - k; a = va; t = vt; x = (v >> 16) & 31u; break; }
+        }
+        if (a64_is_jump_or_call(v)) return false;
+    }
+    if (!l || t == 18 || t == 31) return false;
+    for (size_t q = l + 1; q < j; q++) if (a64_may_write(w[q], a) || a64_may_write(w[q], t)) return false;
+    /* cmp Wi, #N ; b.hi (N + 1 entries) or b.hs (N) just before it */
+    uint32_t count = 0;
+    for (size_t k = 1; k <= 8 && k + 1 <= l; k++) {
+        size_t q = l - k;
+        uint32_t v = w[q];
+        if ((v & 0xFF00001Fu) == 0x54000008u || (v & 0xFF00001Fu) == 0x54000002u) {
+            uint32_t c = w[q - 1];
+            if ((c & 0x7FC0001Fu) == 0x7100001Fu && ((c >> 5) & 31u) == x) {
+                uint32_t n = (c >> 10) & 0xFFFu;
+                count = (v & 0xFu) == 2 ? n : n + 1;
+                for (size_t z = q + 1; z < l; z++) if (a64_may_write(w[z], x)) return false;
+            }
+            break;
+        }
+        if (a64_may_write(v, x) || a64_is_jump_or_call(v)) break;
+    }
+    if (count == 0 || count > 256) return false;
+    /* the base: add Xt, Xt, #lo12 after adrp Xt, or adr Xt; branches may lie between (a loop around the switch), calls may not */
+    size_t def = 0;
+    bool have_add = false;
+    uint32_t lo = 0;
+    uint64_t table = 0;
+    int kind = -1;
+    for (size_t k = 1; k <= 256 && k <= l; k++) {
+        size_t q = l - k;
+        uint32_t v = w[q];
+        uint64_t pc = v0 + (uint64_t)q * 4;
+        if ((v & 0xFC000000u) == 0x94000000u || (v & 0xFE000000u) == 0xD6000000u) return false;
+        if (!have_add) {
+            if ((v & 0x9F000000u) == 0x10000000u && (v & 31u) == t) { table = pc + (uint64_t)adr_imm(v); def = q; kind = 1; break; }
+            if ((v & 0xFFC00000u) == 0x91000000u && (v & 31u) == t && ((v >> 5) & 31u) == t) { have_add = true; lo = (v >> 10) & 0xFFFu; continue; }
+            if (a64_may_write(v, t)) return false;
+        } else {
+            if ((v & 0x9F000000u) == 0x90000000u && (v & 31u) == t) { table = (pc & ~(uint64_t)0xFFF) + (uint64_t)(adr_imm(v) << 12) + lo; def = q; kind = 0; break; }
+            if (a64_may_write(v, t)) return false;
+        }
+    }
+    if (kind < 0 || (table & 3)) return false;
+    if (table < L->base_vaddr || table - L->base_vaddr + (uint64_t)count * 4 > (uint64_t)L->npages * PAGE) return false;
+    /* the cases: in this code range, near the switch */
+    const int32_t *ent = (const int32_t *)waddr(L, table - L->base_vaddr);
+    uint64_t site = v0 + (uint64_t)i * 4, defva = v0 + (uint64_t)def * 4, hi = site, end = v0 + (uint64_t)nwords * 4;
+    for (uint32_t e = 0; e < count; e++) {
+        uint64_t to = table + (uint64_t)(int64_t)ent[e];
+        if ((to & 3) || to < v0 || to >= end || to + 0x10000 < site || to > site + 0x10000) return false;
+        if (to > hi) hi = to;
+    }
+    /* Branches into the stretch from the base to the br from elsewhere: none may land after the ldrsw, and none may come
+     * from code that changes the base (a loop back to the switch keeps it) */
+    size_t from = def > 16384 ? def - 16384 : 0, to_i = (size_t)((hi - v0) / 4) + 8 + 16384;
+    if (to_i > nwords) to_i = nwords;
+    size_t smin = (size_t)-1, smax = 0;
+    for (size_t q = from; q < to_i; q++) {
+        if (q >= def && q <= i) continue;
+        uint64_t to;
+        if (!a64_branch_to(w[q], v0 + (uint64_t)q * 4, &to) || to <= defva || to > site) continue;
+        if (to > v0 + (uint64_t)l * 4) return false;
+        if (q < smin) smin = q;
+        if (q > smax) smax = q;
+    }
+    if (smax) {
+        size_t lo_q = smin < l ? smin : l + 1, hi_q = smax > l ? smax : l;
+        for (size_t z = lo_q; z <= hi_q; z++) if ((z < def || z > l) && a64_may_write(w[z], t)) return false;
+    }
+    out->site = site; out->def = defva; out->table = table; out->lo12 = lo; out->count = count; out->base = (uint8_t)t; out->kind = (uint8_t)kind;
+    return true;
+}
+
+/* Every `br x18` site's table, found before patch_image changes anything. */
+static void jt_scan(tl_lib *L)
+{
+    L->jt = NULL; L->njt = 0;
+    size_t cap = 0;
+    for (int r = 0; r < L->ncode; r++) {
+        const uint32_t *w = (const uint32_t *)(L->rw + (L->code[r].start - L->base_vaddr));
+        size_t nwords = (size_t)((L->code[r].end - L->code[r].start) / 4);
+        for (size_t i = 0; i < nwords; i++) {
+            if (w[i] != 0xD61F0240u) continue;                      /* br x18 */
+            struct tl_jt j;
+            if (!jt_find(L, w, nwords, L->code[r].start, i, &j)) continue;
+            if (L->njt == cap) {
+                struct tl_jt *n = realloc(L->jt, (cap = cap ? cap * 2 : 8) * sizeof(*n));
+                if (!n) return;
+                L->jt = n;
+            }
+            L->jt[L->njt++] = j;
+        }
+    }
+}
+/* Whether a word is in one of those tables (data: never patched as an instruction). */
+static bool jt_table_word(const tl_lib *L, uint64_t va)
+{
+    for (size_t k = 0; k < L->njt; k++) if (va >= L->jt[k].table && va < L->jt[k].table + (uint64_t)L->jt[k].count * 4) return true;
+    return false;
+}
+
+/* The `br x18` at site_rw (executable address pc) jumps through a table jt_scan found: write a landing pad per entry at
+ * pads_rx (the stub pages, right after this site's stub) and point the entries at them. Returns the pads' bytes, 0 when
+ * the site keeps the plain stub. The base instruction comes before the site, so it is final by now: its address is the
+ * one the code adds to an entry (the executable view, or the writable view when the table's page is reached as data). */
+static size_t jt_pads(tl_lib *L, const uint32_t *site_rw, const uint8_t *pc, uint8_t *pads_rx)
+{
+    uint64_t site = (uint64_t)(pc - L->rx) + L->base_vaddr;
+    const struct tl_jt *J = NULL;
+    for (size_t k = 0; k < L->njt && !J; k++) if (L->jt[k].site == site) J = &L->jt[k];
+    if (!J) return 0;
+    size_t bytes = (size_t)J->count * 16;
+    if (L->stub_used + X18_STUB_BYTES + bytes > L->stub_cap) { L->n_jt_failed++; return 0; }
+    const uint32_t d = site_rw[-(ptrdiff_t)((site - J->def) / 4)];
+    const uint8_t *dpc = pc - (site - J->def);
+    uintptr_t base;
+    if (J->kind == 0 && (d & 0x9F000000u) == 0x90000000u && (d & 31u) == J->base)
+        base = ((uintptr_t)dpc & ~(uintptr_t)0xFFF) + (uintptr_t)(adr_imm(d) << 12) + J->lo12;
+    else if (J->kind == 1 && (d & 0x9F000000u) == 0x10000000u && (d & 31u) == J->base)
+        base = (uintptr_t)dpc + (uintptr_t)adr_imm(d);
+    else { L->n_jt_failed++; return 0; }   /* the base instruction became a stub: keep the plain one */
+    uint64_t off = J->table - L->base_vaddr;
+    const uint8_t *tx = L->rx + off;
+    int32_t *ent;
+    if (base == (uintptr_t)tx) ent = (int32_t *)(L->rw + off);
+    else if (base == (uintptr_t)data_view(L, tx) && !(L->build && mixed_page(L, (size_t)(off / PAGE)))) ent = (int32_t *)waddr(L, off);
+    else { L->n_jt_failed++; return 0; }
+    uint8_t *pads_rw = L->stub_rw + (pads_rx - L->stub_rx);
+    for (uint32_t e = 0; e < J->count; e++) {     /* every entry fits before any is changed */
+        int64_t delta = (int64_t)(uintptr_t)(pads_rx + e * 16) - (int64_t)base;
+        const uint8_t *to = L->rx + (J->table + (uint64_t)(int64_t)ent[e] - L->base_vaddr);
+        if (delta != (int32_t)delta || !in_range_b(pads_rx + e * 16 + 8, to)) { L->n_jt_failed++; return 0; }
+    }
+    for (uint32_t e = 0; e < J->count; e++) {
+        uint8_t *prx = pads_rx + e * 16;
+        uint32_t *p = (uint32_t *)(pads_rw + e * 16);
+        const uint8_t *to = L->rx + (J->table + (uint64_t)(int64_t)ent[e] - L->base_vaddr);
+        p[0] = e_ldur(16, -16);
+        p[1] = e_ldur(17, -8);
+        p[2] = e_b(prx + 8, to);
+        p[3] = 0xD503201Fu;
+        ent[e] = (int32_t)((int64_t)(uintptr_t)prx - (int64_t)base);
+    }
+    L->n_jt++;
+    return bytes;
+}
+
 enum { X18_NONE = 0, X18_DONE = 1, X18_FAILED = 2 };
 
 /* Rewrite the instruction at site_rw (executable address pc) if it names x18. */
@@ -1355,6 +1603,7 @@ static int x18_rewrite(tl_lib *L, uint32_t *site_rw, const uint8_t *pc)
     uint8_t *rx = L->stub_rx + L->stub_used, *rw = L->stub_rw + L->stub_used;
     uint32_t c[X18_STUB_BYTES / 4];
     int n = 0;
+    size_t pads = 0;   /* bytes of landing pads after the stub (a `br x18` through a switch table) */
     const uint8_t *back = pc + 4;
     uint32_t used = a64_gpr_mask(insn);
 #define EMIT(word) do { uint32_t w_ = (word); c[n++] = w_; } while (0)
@@ -1394,6 +1643,12 @@ static int x18_rewrite(tl_lib *L, uint32_t *site_rw, const uint8_t *pc)
         EMIT(e_str0(S, T));
         EMIT(e_ldur(T, -8)); EMIT(e_ldur(S, -16));
         EMIT_B(back);
+    } else if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u && in_range_b(pc, rx) && (pads = jt_pads(L, site_rw, pc, rx + X18_STUB_BYTES)) > 0) {   /* br x18, a switch */
+        /* the table's entries now name landing pads that restore x16 and x17 (jt_pads) */
+        EMIT(e_stur(16, -16)); EMIT(e_stur(17, -8));
+        EMIT_SLOT_ADDR(17, 16);
+        EMIT(e_ldr0(17, 17));
+        EMIT(0xD61F0000u | (17u << 5));
     } else if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u) {                       /* br x18 */
         EMIT(e_stur(16, -16));
         EMIT_SLOT_ADDR(17, 16);
@@ -1471,7 +1726,7 @@ emitted:
     if (n > X18_STUB_BYTES / 4 || !in_range_b(pc, rx)) return X18_FAILED;
     memcpy(rw, c, (size_t)n * 4);
     for (int i = n; i < X18_STUB_BYTES / 4; i++) ((uint32_t *)rw)[i] = 0xD503201Fu;
-    L->stub_used += X18_STUB_BYTES;
+    L->stub_used += X18_STUB_BYTES + pads;
     *site_rw = e_b(pc, rx);
     return X18_DONE;
 }
@@ -1537,6 +1792,7 @@ static bool adrp_targets_code(const tl_lib *L, const uint32_t *w, size_t i, size
 static void patch_image(tl_lib *L, size_t *n_tpidr, size_t *n_adrp, size_t *n_adr, size_t *n_svc)
 {
     *n_tpidr = *n_adrp = *n_adr = *n_svc = 0;
+    jt_scan(L);   /* before anything changes: the switch tables `br x18` sites jump through */
     /* Only instructions are patched: many libraries put .rodata and .eh_frame in the same
      * executable segment as .text, and a data word that happens to look like an adrp or a
      * load must be left alone. */
@@ -1553,6 +1809,7 @@ static void patch_image(tl_lib *L, size_t *n_tpidr, size_t *n_adrp, size_t *n_ad
             /* Only the x18 rewrite is held back: it matches a word on a handful of ordinary bit fields, and a quarter of a constant table does. The
              * others (adrp, adr, mrs, svc) match fixed patterns that a constant almost never has, and the code beside a table needs them. */
             bool is_data = dmap && ((dmap[i >> 3] >> (i & 7)) & 1);
+            if (L->njt && jt_table_word(L, L->code[r].start + (uint64_t)i * 4)) continue;   /* a switch table inside .text (jt_pads may have changed it) */
             /* TL_X18_RANGE=<lo>-<hi> (hex vaddrs) or TL_X18_OFF: rewrite fewer sites, to find one that is mishandled. A Mac does not clear x18, so leaving it is safe to test with. */
             static int dbg = -1; static uint64_t dbg_lo, dbg_hi;
             if (dbg < 0) { const char *e = getenv("TL_X18_RANGE"); dbg = getenv("TL_X18_OFF") ? 1 : 0; if (e) { dbg = 2; sscanf(e, "%llx-%llx", (unsigned long long *)&dbg_lo, (unsigned long long *)&dbg_hi); } }
@@ -1626,6 +1883,7 @@ static void patch_image(tl_lib *L, size_t *n_tpidr, size_t *n_adrp, size_t *n_ad
         }
         free(dmap);
     }
+    free(L->jt); L->jt = NULL; L->njt = 0;
 }
 #else
 static void patch_image(tl_lib *L, size_t *a, size_t *b, size_t *c, size_t *d) { (void)L; *a = *b = *c = *d = 0; }
@@ -2549,7 +2807,7 @@ static tl_lib *map_library(const char *name, uint8_t *file, size_t flen)
                 if (tv >= 0 && (size_t)tv < npages * PAGE && (mix[(size_t)tv / PAGE] || (flags[(size_t)tv / PAGE] & TL_PAGE_W))) stub_bytes += 32;
             }
             else if (((v & 31u) == 18 || ((v >> 5) & 31u) == 18 || ((v >> 10) & 31u) == 18 || ((v >> 16) & 31u) == 18) && a64_uses_gpr(v, 18, NULL))
-                stub_bytes += X18_STUB_BYTES;
+                stub_bytes += X18_STUB_BYTES + (v == 0xD61F0240u ? 16 * 256 : 0);   /* br x18: room for a switch table's landing pads */
         }
     }
     size_t nstub = (stub_bytes + PAGE - 1) / PAGE;
@@ -2915,6 +3173,8 @@ static bool relocate(tl_lib *L)
         if (sv) tl_log_line("ld:   %s: %zu raw system-call sites rewritten", L->name, sv);
         if (L->n_x18 || L->n_x18_failed) tl_log_line("ld:   %s: %zu instructions using x18 rewritten for the virtual register%s", L->name, L->n_x18,
                                                      L->n_x18_failed ? " (and some that could not be)" : "");
+        if (L->n_jt || L->n_jt_failed) tl_log_line("ld:   %s: %zu switch%s through x18 given landing pads%s", L->name, L->n_jt, L->n_jt == 1 ? "" : "es",
+                                                   L->n_jt_failed ? " (some could not be: x17 is lost there)" : "");
         if (L->n_x18_data) tl_log_line("ld:   %s: %zu words that look like x18 instructions left alone: they are constants outside every function", L->name, L->n_x18_data);
     }
     return true;

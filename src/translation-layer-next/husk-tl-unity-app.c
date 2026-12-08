@@ -222,6 +222,7 @@ static void *heartbeat_thread(void *arg)
         if (tick < 40) usleep(500000); else sleep(3);          /* twice a second for the first twenty seconds */
         atomic_fetch_add(&g_hb_rounds, 1);
         unsigned long f = engine_frames();
+        if (f < last) last = 0;   /* a new game after a switch counts from 0 */
 #if TARGET_OS_IPHONE
         size_t guest_va = 0, va = tl_mm_address_space_used(&guest_va);
         {   /* far more than a game usually has: say once what it is */
@@ -486,8 +487,9 @@ static void *launch_thread(void *arg)
         return NULL;
     }
     atomic_store(&A.state, HUSK_UNITY_RUNNING);
+    static atomic_bool hb_started;   /* one for the process: a game started after a switch has it already (two counted each frame) */
     pthread_t hb;
-    if (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0) pthread_detach(hb);
+    if (!atomic_exchange(&hb_started, true) && pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0) pthread_detach(hb);
     /*
      * This thread loaded the game's libraries and ran their JNI_OnLoad, which on Android is the UI thread, and that thread
      * never ends. Some code relies on it: Geode 5 takes this thread as the game's main thread and keeps thread-local state
@@ -527,6 +529,10 @@ void husk_native_unload(void)
     tl_ld_reset_session();
     A.nextra = 0;
     A.apk[0] = 0;
+    /* The ended game was paused above, and with it Husk's sound output; nothing else un-pauses it. Left paused, the next game
+     * had no sound, its mixer waited for ever, and Football Heroes' OpenSL buffers never drained or called back (after
+     * Lockdown it froze as a match loaded, its unplayed buffers piling up in memory). */
+    tl_audio_set_paused(false);
     atomic_store(&A.state, HUSK_UNITY_IDLE);
     tl_log_line("native: session cleared; another app can start");
 }
