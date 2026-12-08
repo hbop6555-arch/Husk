@@ -734,7 +734,14 @@ static void ov_draw(overlay *o, int vw, int vh)
  * draws it where the SurfaceView is, under the window's views. A context that cannot share (ANGLE refuses some pairs) reads its
  * frame back into memory instead. */
 typedef struct { EGLContext c; int version; bool readback; } app_ctx;
-typedef struct { EGLSurface pb; int w, h; uint32_t tex[2]; int tw[2], th[2]; int cur; uint8_t *px; } app_surf;
+typedef struct app_surf { EGLSurface pb; int w, h; uint32_t tex[2]; int tw[2], th[2]; int cur; uint8_t *px;
+                          int rx, ry, rw, rh; bool placed; struct app_surf *next; } app_surf;
+/* Every surface made here, so a swap the app makes from its own code (the EGL library, not EGL10) can be told apart: Batman:
+ * Arkham City Lockdown makes its context and surface through EGL10 and swaps with libEGL's eglSwapBuffers, which on a pbuffer shows
+ * nothing. The context made current on each thread, for that swap. */
+static app_surf *g_app_surfs;
+static pthread_mutex_t g_app_surfs_lk = PTHREAD_MUTEX_INITIALIZER;
+static __thread void *t_app_ctx;
 static struct {
     pthread_mutex_t lk;
     pthread_cond_t cv;
@@ -781,6 +788,7 @@ NAT(EN_destroyContext)
     if (!c) return true;
     unsigned (*destroy)(EGLDisplay, EGLContext) = tl_egl_resolve("eglDestroyContext");
     if (destroy) destroy(E2.dpy, c->c);
+    if (t_app_ctx == c) t_app_ctx = NULL;
     free(c);
     return true;
 }
@@ -796,6 +804,9 @@ NAT(EN_createSurface)
     if (!pb) { tl_log_line("egl: no %dx%d surface for the app", w, h); return true; }
     app_surf *s = calloc(1, sizeof(*s));
     s->pb = pb; s->w = w; s->h = h;
+    pthread_mutex_lock(&g_app_surfs_lk);
+    s->next = g_app_surfs; g_app_surfs = s;
+    pthread_mutex_unlock(&g_app_surfs_lk);
     ret->j = (int64_t)(uintptr_t)s;
     return true;
 }
@@ -808,6 +819,9 @@ NAT(EN_destroySurface)
     pthread_mutex_lock(&E2.lk);
     if (E2.on && (E2.tex == s->tex[0] || E2.tex == s->tex[1])) { E2.on = false; E2.seq++; }
     pthread_mutex_unlock(&E2.lk);
+    pthread_mutex_lock(&g_app_surfs_lk);
+    for (app_surf **pp = &g_app_surfs; *pp; pp = &(*pp)->next) if (*pp == s) { *pp = s->next; break; }
+    pthread_mutex_unlock(&g_app_surfs_lk);
     if (destroy) destroy(E2.dpy, s->pb);
     free(s->px);
     free(s);
@@ -821,6 +835,7 @@ NAT(EN_makeCurrent)
     app_surf *s = (app_surf *)(uintptr_t)a[0].j;
     app_ctx *c = (app_ctx *)(uintptr_t)a[1].j;
     ret->j = 0;
+    t_app_ctx = c;
     if (!E2.ready) { ret->z = !c; return true; }
     if (!c) { ret->z = makeCurrent(E2.dpy, NULL, NULL, NULL) != 0; return true; }
     EGLSurface surf = s ? s->pb : NULL;
@@ -832,17 +847,12 @@ NAT(EN_makeCurrent)
         surf = tiny;
     }
     ret->z = makeCurrent(E2.dpy, surf, surf, c->c) != 0;
-    if (!ret->z) tl_log_line("egl: makeCurrent failed for the app's thread");
+    if (!ret->z) { t_app_ctx = NULL; tl_log_line("egl: makeCurrent failed for the app's thread"); }
     return true;
 }
-/* swap(surface, context, x, y, w, h): the frame the app drew goes on screen at the view's place */
-NAT(EN_swap)
+/* The frame the app drew on surface s (context c current) goes on screen at x, y, w, h */
+static bool app_swap(app_surf *s, app_ctx *c, int vx, int vy, int vw, int vh)
 {
-    (void)self;
-    app_surf *s = (app_surf *)(uintptr_t)a[0].j;
-    app_ctx *c = (app_ctx *)(uintptr_t)a[1].j;
-    ret->j = 0;
-    if (!s || !c) return true;
     void (*getIntegerv)(uint32_t, int32_t *) = gl_fn("glGetIntegerv");
     void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
     void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
@@ -887,11 +897,22 @@ NAT(EN_swap)
         pthread_mutex_lock(&E2.lk);
         E2.tex = s->tex[k]; E2.pw = s->w; E2.ph = s->h;
     }
-    E2.x = a[2].i; E2.y = a[3].i; E2.w = a[4].i > 0 ? a[4].i : s->w; E2.h = a[5].i > 0 ? a[5].i : s->h;
+    E2.x = vx; E2.y = vy; E2.w = vw > 0 ? vw : s->w; E2.h = vh > 0 ? vh : s->h;
     E2.on = true; E2.seq++;
     pthread_mutex_unlock(&E2.lk);
     if (fb && bindFb) bindFb(0x8D40, (uint32_t)fb);
-    ret->z = true;
+    return true;
+}
+/* swap(surface, context, x, y, w, h): the frame the app drew goes on screen at the view's place */
+NAT(EN_swap)
+{
+    (void)self;
+    app_surf *s = (app_surf *)(uintptr_t)a[0].j;
+    app_ctx *c = (app_ctx *)(uintptr_t)a[1].j;
+    ret->j = 0;
+    if (!s || !c) return true;
+    s->rx = a[2].i; s->ry = a[3].i; s->rw = a[4].i; s->rh = a[5].i; s->placed = true;
+    ret->z = app_swap(s, c, a[2].i, a[3].i, a[4].i, a[5].i);
     return true;
 }
 /* the GL thread Husk drives GLSurfaceView from: there EGL10 answers for the context it made */
@@ -952,6 +973,29 @@ void tl_javaapp_app_pixels(const void *px, int w, int h)
     E2.x = 0; E2.y = 0; E2.w = A.cfg.width; E2.h = A.cfg.height;
     E2.on = true; E2.seq++;
     pthread_mutex_unlock(&E2.lk);
+}
+/* For EGL: eglSwapBuffers from the app's own code on a surface made through EGL10 (a pbuffer, see above). True when it was one:
+ * its frame goes where the last EGL10 swap put it, or, before any, in the middle of the window (a full-screen SurfaceView). */
+bool tl_javaapp_native_swap(void *surface)
+{
+    if (!surface) return false;
+    app_surf *s = NULL;
+    pthread_mutex_lock(&g_app_surfs_lk);
+    for (app_surf *p = g_app_surfs; p; p = p->next) if (p->pb == surface) { s = p; break; }
+    pthread_mutex_unlock(&g_app_surfs_lk);
+    if (!s) return false;
+    app_ctx *c = t_app_ctx;
+    if (!c) return true;
+    int x = s->rx, y = s->ry, w = s->rw, h = s->rh;
+    if (!s->placed) {
+        w = s->w; h = s->h;
+        x = A.cfg.width > w ? (A.cfg.width - w) / 2 : 0;
+        y = A.cfg.height > h ? (A.cfg.height - h) / 2 : 0;
+    }
+    static atomic_int said;
+    if (atomic_fetch_add(&said, 1) == 0)
+        tl_log_line("egl: the app swaps its EGL10 surface (%dx%d) from its own code: the frames go on screen at %d,%d %dx%d", s->w, s->h, x, y, w, h);
+    return app_swap(s, c, x, y, w, h);
 }
 static uint64_t app_frame_seq(void) { pthread_mutex_lock(&E2.lk); uint64_t q = E2.seq; pthread_mutex_unlock(&E2.lk); return q; }
 static bool app_frame_on(void) { pthread_mutex_lock(&E2.lk); bool q = E2.on; pthread_mutex_unlock(&E2.lk); return q; }

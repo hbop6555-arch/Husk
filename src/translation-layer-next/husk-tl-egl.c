@@ -272,6 +272,7 @@ static void *tex_window_of(EGLSurface s)
  * screen under the app's views. Two window surfaces on one layer is what a phone refuses (EGL_BAD_ALLOC). */
 __attribute__((weak)) bool tl_javaapp_compositing(void);
 __attribute__((weak)) void tl_javaapp_app_pixels(const void *px, int w, int h);
+__attribute__((weak)) bool tl_javaapp_native_swap(void *surface);
 #define MAX_COMP_SURFACES 8
 static EGLSurface g_comp_surf[MAX_COMP_SURFACES];
 static bool comp_surface(EGLSurface s)
@@ -437,12 +438,36 @@ static EGLBoolean w_eglSwapBuffers(EGLDisplay d, EGLSurface s)
     objc_autoreleasePoolPop(pool);
     return r;
 }
+/* The first swap of each surface, what kind it is, and the thread: when a game's picture stops while it still swaps (Football
+ * Heroes Online's composited swaps stopped and others went on), which surface the swaps went to. */
+static void note_swap(EGLSurface s, const char *kind)
+{
+    enum { SEEN = 32 };
+    static EGLSurface seen[SEEN]; static int nseen; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    bool fresh = true;
+    pthread_mutex_lock(&lk);
+    for (int i = 0; i < nseen; i++) if (seen[i] == s) fresh = false;
+    if (fresh) { if (nseen < SEEN) seen[nseen++] = s; else fresh = false; }
+    pthread_mutex_unlock(&lk);
+    if (!fresh) return;
+    char tn[64] = "";
+    pthread_getname_np(pthread_self(), tn, sizeof(tn));
+    tl_log_line("egl: first swap of surface %p (%s) on thread %s, swap #%lu", s, kind, tn[0] ? tn : "(unnamed)", atomic_load(&E.presented) + 1);
+}
 static EGLBoolean swap_buffers(EGLDisplay d, EGLSurface s)
 {
     void *texwin = tex_window_of(s);
-    if (texwin) { tex_swap(d, s, texwin); return EGL_TRUE; }
+    if (texwin) { note_swap(s, "TextureView"); tex_swap(d, s, texwin); return EGL_TRUE; }
+    if (tl_javaapp_native_swap && tl_javaapp_native_swap(s)) {     /* a surface the app made through EGL10: a pbuffer, shown by Husk */
+        note_swap(s, "the app's EGL10 surface");
+        unsigned long n = atomic_fetch_add(&E.presented, 1) + 1;
+        if (n <= 3 || n % 600 == 0) tl_log_line("egl: swap #%lu (the app's EGL10 surface)", n);
+        return EGL_TRUE;
+    }
+    bool comp = comp_surface(s);
+    note_swap(s, comp ? "window, composited under the app's views" : !s ? "no surface" : "window or pbuffer, swapped as it is");
     unsigned long n = atomic_fetch_add(&E.presented, 1) + 1;
-    if (comp_surface(s)) {
+    if (comp) {
         EGLint w = 0, h = 0;
         const uint8_t *px = read_back(d, s, &w, &h);
         if (px && tl_javaapp_app_pixels) tl_javaapp_app_pixels(px, w, h);
