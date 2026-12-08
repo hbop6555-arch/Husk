@@ -43,6 +43,10 @@ bool a32dyn_run(a32dyn_cpu *cpu);
 /* The guest space now holds another game: every Jit drops what it compiled before it runs again. */
 void a32dyn_new_session(void);
 
+/* Ending a game: while on, a run that is asked to stop (a32dyn_halt_all, every Jit) ends where it is. */
+void a32dyn_set_quit(bool on);
+void a32dyn_halt_all(void);
+
 #ifdef __cplusplus
 }
 #endif

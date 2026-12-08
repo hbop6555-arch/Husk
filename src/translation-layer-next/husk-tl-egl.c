@@ -217,8 +217,10 @@ static int shared_ctx_version(EGLContext c)
     pthread_mutex_unlock(&g_shared_lk);
     return v;
 }
+static void ctx_forget(EGLContext c);
 static EGLBoolean w_eglDestroyContext(EGLDisplay d, EGLContext c)
 {
+    ctx_forget(c);
     pthread_mutex_lock(&g_shared_lk);
     for (int i = 0; i < MAX_SHARED_CTX && c; i++) if (g_shared_ctx[i].c == c) g_shared_ctx[i].c = NULL;
     pthread_mutex_unlock(&g_shared_lk);
@@ -276,6 +278,40 @@ PASS_BOOL(eglReleaseThread, (void), ())
 
 static const char *w_eglQueryString(EGLDisplay d, EGLint name) { return a_eglQueryString(d, name); }
 static bool g_es31_shim;           /* defined with the rest of the shim, below */
+/* Every context made through here (the app's, its threads', the compositor's), so an app that ends leaves no GPU memory
+ * behind: its textures belong to the share group, which lives as long as any of its contexts (tl_egl_end_app_contexts). */
+#define MAX_ALL_CTX 128
+static struct { EGLDisplay d; EGLContext c; } g_all_ctx[MAX_ALL_CTX];
+static void ctx_remember(EGLDisplay d, EGLContext c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&g_shared_lk);
+    for (int i = 0; i < MAX_ALL_CTX; i++) if (!g_all_ctx[i].c) { g_all_ctx[i].d = d; g_all_ctx[i].c = c; break; }
+    pthread_mutex_unlock(&g_shared_lk);
+}
+static void ctx_forget(EGLContext c)
+{
+    pthread_mutex_lock(&g_shared_lk);
+    for (int i = 0; i < MAX_ALL_CTX && c; i++) if (g_all_ctx[i].c == c) g_all_ctx[i].c = NULL;
+    pthread_mutex_unlock(&g_shared_lk);
+}
+/* The app has ended and its threads are joined: every context still alive is destroyed (one still current on a thread that
+ * ended goes when ANGLE lets it). */
+void tl_egl_end_app_contexts(void)
+{
+    if (!E.ready) return;
+    int n = 0;
+    pthread_mutex_lock(&g_shared_lk);
+    for (int i = 0; i < MAX_ALL_CTX; i++) {
+        if (!g_all_ctx[i].c) continue;
+        a_eglDestroyContext(g_all_ctx[i].d, g_all_ctx[i].c);
+        g_all_ctx[i].c = NULL;
+        n++;
+    }
+    for (int i = 0; i < MAX_SHARED_CTX; i++) g_shared_ctx[i].c = NULL;
+    pthread_mutex_unlock(&g_shared_lk);
+    if (n) tl_log_line("egl: the ended app's %d GL context(s) destroyed, with their textures and buffers", n);
+}
 static EGLContext w_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share, const EGLint *at)
 {
     /* A game that insists on ES 3.1 or 3.2 (Unreal Engine tries 3.2, then 3.1) is given the 3.0 context ANGLE can make: the version it is then told is the shim's. */
@@ -308,6 +344,7 @@ static EGLContext w_eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext share
         }
     }
     if (!ctx) ctx = a_eglCreateContext(d, cfg_real(c), share, at);
+    ctx_remember(d, ctx);
     static int trace = -1;
     if (trace < 0) trace = getenv("TL_EGL_TRACE") ? 1 : 0;
     if (trace || !ctx) {

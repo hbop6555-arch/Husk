@@ -121,6 +121,10 @@ std::atomic<unsigned> g_gen{0};
  * otherwise use up the exclusive monitor's kMaxJits slots. */
 std::mutex g_ids_lk;
 std::vector<std::size_t> g_free_ids;
+/* Every Jit made, by id, so a game being ended can stop all of them (a32dyn_halt_all); and whether one is ending. */
+struct Env;
+std::atomic<Env *> g_envs[kMaxJits];
+std::atomic<bool> g_quit{false};
 
 class HuskCoproc;
 
@@ -137,6 +141,7 @@ struct Env final : A32::UserCallbacks {
     bool grow = false;              /* ... to move to a bigger cache (a32dyn_run does it) */
     ~Env()
     {
+        if (id < kMaxJits) { Env *me = this; g_envs[id].compare_exchange_strong(me, nullptr); }
         jit.reset();
         std::lock_guard<std::mutex> g(g_ids_lk);
         g_free_ids.push_back(id);
@@ -369,6 +374,7 @@ std::unique_ptr<Env> make_env(std::size_t cache, bool *no_memory)
         if (no_memory) *no_memory = true;
         return nullptr;             /* ~Env gives the id back */
     }
+    g_envs[id].store(e.get());
     return e;
 }
 
@@ -506,6 +512,18 @@ extern "C" void a32dyn_new_session(void)
     g_gen.fetch_add(1);
 }
 
+/* A game is being ended (on) or another may start (off). While on, every Jit is asked to stop where it is (a guest thread
+ * that loops without calling an import never reaches the place where it would be told), and a run so stopped ends. */
+extern "C" void a32dyn_set_quit(bool on)
+{
+    g_quit.store(on);
+}
+extern "C" void a32dyn_halt_all(void)
+{
+    for (std::size_t i = 0; i < kMaxJits; i++)
+        if (Env *e = g_envs[i].load(); e && e->jit) e->jit->HaltExecution(HaltReason::UserDefined3);
+}
+
 extern "C" bool a32dyn_ready(void)
 {
     return g_mem && !g_broken;
@@ -533,6 +551,7 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
     e->cpu = cpu;
     e->done = false;
     e->jit->ClearHalt(HaltReason::UserDefined1);
+    e->jit->ClearHalt(HaltReason::UserDefined3);     /* a halt from an ended game's stop */
 
     const std::size_t depth = t_depth;
     t_depth++;
@@ -544,6 +563,11 @@ extern "C" bool a32dyn_run(a32dyn_cpu *cpu)
         e->pending = false;         /* a full cache was emptied as the run returned, or grow is set */
         if (e->done) break;
         if (e->grow) { e = grown(e, depth, true); continue; }
+        if ((std::uint32_t)hr & (std::uint32_t)HaltReason::UserDefined3) {
+            if (g_quit.load()) break;               /* the game is being ended: this call is over */
+            e->jit->ClearHalt(HaltReason::UserDefined3);
+            if (!((std::uint32_t)hr & ~(std::uint32_t)HaltReason::UserDefined3)) continue;
+        }
         if ((std::uint32_t)hr & ((std::uint32_t)HaltReason::CacheInvalidation | (std::uint32_t)HaltReason::UserDefined2)) continue;
         tl_log_line("a32dyn: guest stopped (reason %#x) at pc %#x", (unsigned)hr, e->jit->Regs()[15]);
         break;

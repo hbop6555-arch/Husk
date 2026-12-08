@@ -505,7 +505,21 @@ void husk_native_unload(void)
     st = atomic_load(&A.state);
     if (st == HUSK_UNITY_IDLE) return;
     husk_unity_set_paused(true);
-    if (A.engine == ENGINE_JAVA) tl_javaapp_stop();
+    /* A 32-bit game (Football Heroes, Batman, Soccer Superstars...): its code is stopped on every thread first. Its threads
+     * otherwise went on running in guest memory that the next game loads into, and the app's own threads could be inside it,
+     * so the Java side never ended. If some will not stop, the game stays loaded: Close Husk starts the next one. */
+    {
+        bool tl_a32_end_game(int ms);
+        if (!tl_a32_end_game(6000)) {
+            tl_log_line("native: the game's threads did not all stop; close Husk to start another game");
+            return;
+        }
+    }
+    if (A.engine == ENGINE_JAVA) {
+        bool tl_javaapp_stop_failed(void);
+        tl_javaapp_stop();
+        if (tl_javaapp_stop_failed()) { tl_log_line("native: the app did not end; close Husk to start another game"); return; }
+    }
     else if (A.engine == ENGINE_COCOS) tl_cocos_stop();
     else if (A.engine == ENGINE_GODOT) tl_godot_stop();
     else if (A.engine == ENGINE_UNITY) tl_unity_stop();
