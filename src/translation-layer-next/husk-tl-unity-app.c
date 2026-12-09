@@ -552,6 +552,10 @@ static bool launch(int engine, const char *apk, const char *data_dir, void *meta
         }
         husk_native_unload();
     }
+    if (engine != ENGINE_JAVA && husk_native_java_ran()) {
+        tl_log_line("native: a Java app ran in this session, and %s needs another kind of runtime: close Husk to start it", apk);
+        return false;
+    }
     if (!atomic_compare_exchange_strong(&A.state, &expected, HUSK_UNITY_STARTING)) return false;
     A.engine = engine;
     snprintf(A.apk, sizeof(A.apk), "%s", apk);
@@ -743,6 +747,12 @@ bool husk_native_wants_controller(void)
 {
     return tl_ld_find_lib("libdxvk_dxgi.so") || tl_ld_find_lib("libdxvk_d3d11.so") || tl_ld_find_lib("libdxvk_d3d9.so");
 }
+
+/* A Java app (Husk's own Java runtime: Score!, Football Heroes, Batman) ran in this process. The runtime stays once started, and
+ * the other engines' Java side (Unity's, cocos2d-x's...) is Husk's lightweight stand-in, which does not work beside it: Call of
+ * Mini Dino Hunter started after Score! found no com/unity3d/player/NativeLoader and aborted (signal 6). */
+bool husk_native_java_ran(void) { bool tl_jni_dvm_up(void); return tl_jni_dvm_up(); }
+bool husk_native_loaded_is_java(void) { return atomic_load(&A.state) != HUSK_UNITY_IDLE && A.engine == ENGINE_JAVA; }
 
 const char *husk_native_loaded_apk(void)
 {

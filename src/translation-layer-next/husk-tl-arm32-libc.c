@@ -2958,6 +2958,7 @@ static void gl_compiled(uint32_t sh)
     free(src);
 }
 
+static atomic_int g_fbo_made, g_fbo_deleted;   /* the game's glGenFramebuffers / glDeleteFramebuffers, for the log */
 static void gl_call(a32dyn_cpu *c, void *data)
 {
     glent *e = data;
@@ -3014,6 +3015,17 @@ static void gl_call(a32dyn_cpu *c, void *data)
         if (e->name[2] == 'C' && !strcmp(e->name, "glCompileShader")) gl_compiled(c->r[0]);
         if (e->name[2] == 'C' && !strcmp(e->name, "glCreateShader")) fragsh_note((uint32_t)r, c->r[0] == 0x8B30 /* GL_FRAGMENT_SHADER */);
     }
+    /* An incomplete framebuffer is no GL error, so the error log above never shows one. Score! draws each frame through its own
+     * framebuffer and its pitch went black after a few levels until a restart: the first answers other than complete are
+     * logged, with how many framebuffers and textures the game has made and deleted so far. */
+    if (e->name[2] == 'C' && !strcmp(e->name, "glCheckFramebufferStatus") && (uint32_t)r != 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */) {
+        static atomic_int said;
+        if (atomic_fetch_add(&said, 1) < 8)
+            tl_log_line("gl: glCheckFramebufferStatus(0x%x) -> 0x%x (not complete; framebuffers made %d, deleted %d)", ARG(c, 0), (uint32_t)r,
+                        atomic_load(&g_fbo_made), atomic_load(&g_fbo_deleted));
+    }
+    if (e->name[2] == 'G' && !strcmp(e->name, "glGenFramebuffers")) atomic_fetch_add(&g_fbo_made, (int)ARG(c, 0));
+    if (e->name[2] == 'D' && !strcmp(e->name, "glDeleteFramebuffers")) atomic_fetch_add(&g_fbo_deleted, (int)ARG(c, 0));
     if (onech) {
         static atomic_int said;
         if (atomic_fetch_add(&said, 1) < 6) {

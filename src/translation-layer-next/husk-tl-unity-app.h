@@ -162,6 +162,10 @@ void husk_gamepad_update(int slot, unsigned buttons, float lx, float ly, float r
 
 /* The APK of the game started this session, or NULL when none is loaded. */
 const char *husk_native_loaded_apk(void);
+/* Whether Husk's Java runtime ran in this process (it stays; a non-Java engine cannot start after it), and whether the loaded
+ * game is a Java app. Switch Without Closing Husk is offered only between games of the same kind. */
+bool husk_native_java_ran(void);
+bool husk_native_loaded_is_java(void);
 /* Stop the current app and forget its libraries. User-facing Play does not switch games this way. */
 void husk_native_unload(void);
 
