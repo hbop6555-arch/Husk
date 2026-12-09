@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "husk-tl-bionic.h"
 #include "husk-tl-http.h"
@@ -114,6 +115,20 @@ static jobj *direct_buffer(void *mem, int64_t cap)
     return o;
 }
 
+/* Answers for dead game servers that the game cannot do without, given here instead of a request that can only fail.
+ * Triniti's GetServerTime (Call of Mini Zombies 2's slot machine and daily resets: GameData.ResetCurServerTime): the game parses
+ * {"code":0,"datetime":"yyyy-MM-dd HH:mm:ss"} -- "code" compared as JSON text with "0" (so a number), quotes stripped from
+ * "datetime", then split on ' ', '-' and ':' (libil2cpp 0x51a174, literals resolved through the metadata usages). */
+static int canned_answer(const char *url, char *buf, size_t n)
+{
+    if (!url || !strstr(url, "trinitigame.com") || !strstr(url, "GetServerTime")) return -1;
+    time_t now = time(NULL);
+    struct tm lt;
+    localtime_r(&now, &lt);
+    return snprintf(buf, n, "{\"code\":0,\"datetime\":\"%04d-%02d-%02d %02d:%02d:%02d\"}",
+                    lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+}
+
 static void UWR_run(tl_jcall *c)
 {
     uwr *u = U(c->self);
@@ -150,7 +165,16 @@ static void UWR_run(tl_jcall *c)
                            .body = body, .body_len = body_len, .timeout_ms = u->timeout_ms };
     tl_http_response rs;
     tl_log_line("http: %s %s (%zu bytes sent)", u->method, u->url, body_len);
-    if (!tl_http_perform(&rq, &rs)) {
+    char canned[256];
+    int cn = canned_answer(u->url, canned, sizeof(canned));
+    if (cn >= 0 && cn < (int)sizeof(canned)) {
+        header(env, cls, u->ptr, tl_jni_new_string("Content-Type"), tl_jni_new_string("application/json"));
+        length(env, cls, u->ptr, cn);
+        status(env, cls, u->ptr, 200);
+        memcpy(chunk, canned, (size_t)cn);
+        download(env, cls, u->ptr, buf, cn);
+        tl_log_line("http: %s answered by Husk (the game's server is gone): %s", u->url, canned);
+    } else if (!tl_http_perform(&rq, &rs)) {
         tl_log_line("http: %s failed: %s", u->url, rs.message);
         error(env, cls, u->ptr, rs.error, tl_jni_new_string(rs.message));
     } else {

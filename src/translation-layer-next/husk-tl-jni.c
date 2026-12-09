@@ -20,6 +20,7 @@
 #include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 const tl_dvm_hooks *tl_dvm;
+bool tl_jni_dvm_up(void) { return tl_dvm != NULL; }   /* Husk's Java runtime has started in this process */
 
 #define NBUCKETS 512
 static tl_jclass *g_classes[NBUCKETS];

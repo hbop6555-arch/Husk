@@ -148,6 +148,14 @@ struct GamePage: View {
     private var runs: Bool { app.report?.canRun == true }
 
     /// Another session is still in this process: Play would have to unload it, which is what made games slow and crash.
+    /// Switching in this process works only between games of the same kind: Husk's Java runtime (Score!, Football Heroes,
+    /// Batman) stays once it has run, and the other engines' Java stand-in does not work beside it (Dino Hunter after Score!
+    /// aborted at start); a Java app after another engine's game is not tried either.
+    private var switchPossible: Bool {
+        if app.screenEngine == .java { return husk_native_loaded_is_java() }
+        return !husk_native_java_ran()
+    }
+
     private var blockedBy: String? {
         if Router.shared.androidStarted { return "Android" }
         let apk = app.apks.first
@@ -456,7 +464,12 @@ struct GamePage: View {
                 // Unloading in this process keeps JIT attached, so the next game starts without StikDebug again.
                 // Not for full Android (the VM), which only closes with Husk.
                 if other != "Android", Launcher.jitOn || JITLess.enabled {
-                    BigButton(title: "Switch Without Closing Husk", systemImage: "arrow.triangle.2.circlepath") { switchInProcess() }
+                    if switchPossible {
+                        BigButton(title: "Switch Without Closing Husk", systemImage: "arrow.triangle.2.circlepath") { switchInProcess() }
+                    } else {
+                        Text("\(other) and \(app.label) run on different parts of Husk, so switching between them needs Husk to close.")
+                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
                 }
                 BigButton(title: "Close Husk to Play", systemImage: "xmark.circle", prominent: false) { confirmQuit = true }
             }
