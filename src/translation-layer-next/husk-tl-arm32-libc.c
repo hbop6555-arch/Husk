@@ -340,6 +340,30 @@ static void x_memrchr(a32dyn_cpu *c, void *d)
     c->r[0] = r;
 }
 static void x_strerror(a32dyn_cpu *c, void *d) { c->r[0] = gconst(strerror((int)c->r[0] == 11 ? EAGAIN : (int)c->r[0])); }
+/* int strerror_r(int, char *, size_t): bionic's is the POSIX one (Haxe/OpenFL's lime-legacy imports it) */
+static void x_strerror_r(a32dyn_cpu *c, void *d)
+{
+    char *b = (char *)H(c->r[1]); uint32_t n = c->r[2];
+    if (b && n) snprintf(b, n, "%s", strerror((int)c->r[0] == 11 ? EAGAIN : (int)c->r[0]));
+    c->r[0] = 0;
+}
+/* basename: bionic's returns its own buffer, with trailing slashes dropped ("/a/b/" -> "b", "" -> ".") */
+static _Thread_local uint32_t t_base;
+static void x_basename(a32dyn_cpu *c, void *d)
+{
+    if (!t_base) t_base = tl_a32_alloc(1024);
+    char *out = (char *)H(t_base);
+    const char *p = c->r[0] ? S(c->r[0]) : NULL;
+    if (!out) { c->r[0] = 0; return; }
+    if (!p || !p[0]) { strcpy(out, "."); c->r[0] = t_base; return; }
+    size_t e = strlen(p);
+    while (e > 1 && p[e - 1] == '/') e--;
+    size_t b = e;
+    while (b > 0 && p[b - 1] != '/') b--;
+    size_t k = e - b; if (k > 1023) k = 1023;
+    if (k == 0) { strcpy(out, "/"); } else { memcpy(out, p + b, k); out[k] = 0; }
+    c->r[0] = t_base;
+}
 static void x_atoi(a32dyn_cpu *c, void *d) { const char *s = S(c->r[0]); c->r[0] = s ? (uint32_t)atoi(s) : 0; }
 static void x_atol(a32dyn_cpu *c, void *d) { const char *s = S(c->r[0]); c->r[0] = s ? (uint32_t)(int32_t)atol(s) : 0; }
 static void x_atoll(a32dyn_cpu *c, void *d) { const char *s = S(c->r[0]); R64(c, s ? (uint64_t)atoll(s) : 0); }
@@ -1270,6 +1294,15 @@ static void x_localtime(a32dyn_cpu *c, void *d) { time_t t = (time_t)(int32_t)ld
 static void x_gmtime(a32dyn_cpu *c, void *d) { time_t t = (time_t)(int32_t)ld32(c->r[0]); struct tm r; gmtime_r(&t, &r); put_tm(tm_buf(), &r); c->r[0] = tm_buf(); }
 static void x_localtime_r(a32dyn_cpu *c, void *d) { time_t t = (time_t)(int32_t)ld32(c->r[0]); struct tm r; localtime_r(&t, &r); put_tm(c->r[1], &r); c->r[0] = c->r[1]; }
 static void x_gmtime_r(a32dyn_cpu *c, void *d) { time_t t = (time_t)(int32_t)ld32(c->r[0]); struct tm r; gmtime_r(&t, &r); put_tm(c->r[1], &r); c->r[0] = c->r[1]; }
+static _Thread_local uint32_t t_ctime;
+static void x_ctime(a32dyn_cpu *c, void *d)   /* ctime(const time_t *): "Wed Jun 30 21:49:08 1993\n" in a buffer of its own */
+{
+    if (!t_ctime) t_ctime = tl_a32_alloc(32);
+    time_t t = (time_t)(int32_t)ld32(c->r[0]); struct tm r; char buf[32];
+    if (!t_ctime || !localtime_r(&t, &r) || !strftime(buf, sizeof(buf), "%a %b %e %H:%M:%S %Y\n", &r)) { c->r[0] = 0; return; }
+    memcpy(H(t_ctime), buf, strlen(buf) + 1);
+    c->r[0] = t_ctime;
+}
 static void x_mktime(a32dyn_cpu *c, void *d) { struct tm t; get_tm(c->r[0], &t); time_t r = mktime(&t); put_tm(c->r[0], &t); c->r[0] = (uint32_t)r; }
 static void x_difftime(a32dyn_cpu *c, void *d) { RD(c, difftime((time_t)(int32_t)c->r[0], (time_t)(int32_t)c->r[1])); }
 static void x_strftime(a32dyn_cpu *c, void *d)
@@ -1415,6 +1448,23 @@ static void x_cond_timedwait(a32dyn_cpu *c, void *d)
     gmutex *g = make(c->r[1], new_mutex);
     struct timespec ts = { (time_t)(int32_t)ld32(c->r[2]), (long)(int32_t)ld32(c->r[2] + 4) };
     if (!cv || !g) { c->r[0] = 0; return; }
+    uint32_t dpt = gm_lend(g);
+    int r = pthread_cond_timedwait(cv, &g->m, &ts);
+    gm_back(g, dpt);
+    c->r[0] = r == ETIMEDOUT ? 110 : (uint32_t)r;
+}
+/* pthread_cond_timedwait_relative_np(cond, mutex, const timespec *relative): Bink's video threads wait with it */
+static void x_cond_timedwait_rel(a32dyn_cpu *c, void *d)
+{
+    pthread_cond_t *cv = make(c->r[0], new_cond);
+    gmutex *g = make(c->r[1], new_mutex);
+    if (!cv || !g) { c->r[0] = 0; return; }
+    struct timespec now, ts;
+    clock_gettime(CLOCK_REALTIME, &now);
+    long long ns = (long long)(int32_t)ld32(c->r[2] + 4), sec = (int32_t)ld32(c->r[2]);
+    if (!c->r[2]) { sec = 0; ns = 0; }
+    ts.tv_sec = now.tv_sec + (time_t)sec; ns += now.tv_nsec;
+    ts.tv_sec += (time_t)(ns / 1000000000LL); ts.tv_nsec = (long)(ns % 1000000000LL);
     uint32_t dpt = gm_lend(g);
     int r = pthread_cond_timedwait(cv, &g->m, &ts);
     gm_back(g, dpt);
@@ -1700,12 +1750,22 @@ static void x_sysconf(a32dyn_cpu *c, void *d)
     }
 }
 static void x_getuid(a32dyn_cpu *c, void *d) { c->r[0] = 10100; }
-static void x_dlopen(a32dyn_cpu *c, void *d) { c->r[0] = 1; }
+uint32_t tl_a32_lib_handle(const char *path);                 /* husk-tl-arm32.c */
+uint32_t tl_a32_lookup_in(uint32_t handle, const char *name);
+static void x_dlopen(a32dyn_cpu *c, void *d)
+{
+    /* a mapped game library gets its own handle (dlsym looks there first); anything else the old "everything" 1 */
+    const char *p = c->r[0] ? S(c->r[0]) : NULL;
+    uint32_t h = p ? tl_a32_lib_handle(p) : 0;
+    static int logged;
+    if (p && logged < 40) { logged++; tl_log_line("a32: dlopen %s -> %s", p, h ? "that library" : "all libraries"); }
+    c->r[0] = h ? h : 1;
+}
 uint32_t tl_a32_known_import(const char *name);   /* husk-tl-arm32.c */
 static void x_dlsym(a32dyn_cpu *c, void *d)
 {
     const char *n = S(c->r[1]);
-    uint32_t v = n ? tl_a32_lookup(n) : 0;
+    uint32_t v = n ? tl_a32_lookup_in(c->r[0], n) : 0;
     if (!v && n) v = tl_a32_known_import(n);   /* libGLESv2/libandroid/libc names: the import slot, if Husk has one */
     c->r[0] = v;
 }
@@ -1984,6 +2044,44 @@ static void x_gethostbyname(a32dyn_cpu *c, void *d)
     st32(nil, 0);
     st32(buf, name); st32(buf + 4, nil); st32(buf + 8, 2); st32(buf + 12, 4); st32(buf + 16, list);
     c->r[0] = buf;
+}
+
+bool tl_net_blocked_host(const char *host);     /* husk-tl-bionic-net.c */
+/* gethostbyname_r(name, struct hostent *ret, char *buf, size_t buflen, struct hostent **result, int *h_errnop): the
+ * entry and its lists go in the caller's buffer. hxcpp's host_resolve (Haxe sys.net.Host) reads *result from an
+ * uninitialised stack slot, so a do-nothing stub sent it through a garbage pointer. */
+static void x_gethostbyname_r(a32dyn_cpu *c, void *d)
+{
+    const char *n = S(c->r[0]);
+    uint32_t ret = c->r[1], buf = c->r[2], len = c->r[3], resp = ARG(c, 4), errp = ARG(c, 5);
+    if (resp) st32(resp, 0);
+    struct addrinfo hints = { 0 }, *ai = NULL;
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    if (!n || !ret || !buf || tl_net_blocked_host(n) || getaddrinfo(n, NULL, &hints, &ai) != 0 || !ai) {
+        if (ai) freeaddrinfo(ai);
+        if (errp) st32(errp, 1);                                  /* HOST_NOT_FOUND */
+        c->r[0] = 0;
+        return;
+    }
+    uint32_t naddr = 0;
+    for (struct addrinfo *a = ai; a && naddr < 8; a = a->ai_next) if (a->ai_family == AF_INET) naddr++;
+    size_t nl = strlen(n) + 1;
+    uint32_t need = 4u + 4u * (naddr + 1u) + 4u * naddr + (uint32_t)nl;
+    if (len < need || !naddr) { freeaddrinfo(ai); if (errp) st32(errp, 1); c->r[0] = naddr ? 34u : 0u; return; }   /* ERANGE */
+    uint32_t nil = buf, list = buf + 4, addrs = list + 4u * (naddr + 1u), name = addrs + 4u * naddr, k = 0;
+    st32(nil, 0);
+    for (struct addrinfo *a = ai; a && k < naddr; a = a->ai_next) {
+        if (a->ai_family != AF_INET) continue;
+        memcpy(H(addrs + 4u * k), &((struct sockaddr_in *)a->ai_addr)->sin_addr, 4);
+        st32(list + 4u * k, addrs + 4u * k); k++;
+    }
+    st32(list + 4u * k, 0);
+    memcpy(H(name), n, nl);
+    freeaddrinfo(ai);
+    st32(ret, name); st32(ret + 4, nil); st32(ret + 8, 2); st32(ret + 12, 4); st32(ret + 16, list);
+    if (resp) st32(resp, ret);
+    if (errp) st32(errp, 0);
+    c->r[0] = 0;
 }
 
 /* ------------------------------------------------------------------ zlib */
@@ -3199,6 +3297,10 @@ static glent g_gl[] = {
     { "glUniformMatrix4fv", "viiip" }, { "glUseProgram", "vi" }, { "glValidateProgram", "vi" },
     { "glVertexAttrib1f", "vif" }, { "glVertexAttrib2f", "viff" }, { "glVertexAttrib3f", "vifff" },
     { "glVertexAttrib4f", "viffff" }, { "glVertexAttrib4fv", "vip" }, { "glVertexAttribPointer", "viiiiia" },
+    /* Haxe/OpenFL's lime-legacy (MinoMonsters 2): constant attributes and the get-backs it uses */
+    { "glVertexAttrib1fv", "vip" }, { "glVertexAttrib2fv", "vip" }, { "glVertexAttrib3fv", "vip" },
+    { "glGetRenderbufferParameteriv", "viip" }, { "glGetUniformfv", "viip" }, { "glGetUniformiv", "viip" },
+    { "glGetShaderSource", "viipp" },
 };
 
 /* ------------------------------------------------------------------ data imports */
@@ -4092,6 +4194,21 @@ static void x_mbsrtowcs(a32dyn_cpu *c, void *d)   /* mbsrtowcs(wchar_t *dst, con
     st32(srcp, sva + i);
     c->r[0] = n;
 }
+static void x_mbstowcs(a32dyn_cpu *c, void *d)   /* mbstowcs(wchar_t *dst, const char *src, size_t n): UTF-8, 4-byte wchar_t */
+{
+    uint32_t dst = c->r[0], len = c->r[2];
+    const uint8_t *s = H(c->r[1]);
+    if (!s) { c->r[0] = 0; return; }
+    uint32_t n = 0, i = 0;
+    while (!dst || n < len) {
+        uint32_t w = 0;
+        int k = utf8_dec(s + i, 8, &w);
+        if (k <= 0) { if (dst && n < len) st32(dst + 4u * n, 0); break; }
+        if (dst) st32(dst + 4u * n, w);
+        n++; i += (uint32_t)k;
+    }
+    c->r[0] = n;
+}
 static void x_btowc(a32dyn_cpu *c, void *d) { int32_t b = (int32_t)c->r[0]; c->r[0] = b == -1 ? 0xFFFFFFFFu : (uint32_t)(uint8_t)b; }
 static void x_wctob(a32dyn_cpu *c, void *d) { c->r[0] = c->r[0] < 0x100 ? c->r[0] : 0xFFFFFFFFu; }
 static const char *const k_wctypes[] = { "", "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit" };
@@ -4698,7 +4815,7 @@ static const xent g_x[] = {
     { "strcspn", x_strcspn }, { "strcasecmp", x_strcasecmp }, { "strncasecmp", x_strncasecmp }, { "strcoll", x_strcoll },
     { "strdup", x_strdup }, { "strndup", x_strndup }, { "strnlen", x_strnlen }, { "strlcpy", x_strlcpy },
     { "strlcat", x_strlcat }, { "strtok", x_strtok }, { "strtok_r", x_strtok_r }, { "memchr", x_memchr },
-    { "memrchr", x_memrchr }, { "strerror", x_strerror }, { "atoi", x_atoi }, { "atol", x_atol }, { "atoll", x_atoll },
+    { "memrchr", x_memrchr }, { "strerror", x_strerror }, { "strerror_r", x_strerror_r }, { "basename", x_basename }, { "ctime", x_ctime }, { "atoi", x_atoi }, { "atol", x_atol }, { "atoll", x_atoll },
     { "atof", x_atof }, { "strtol", x_strtol }, { "strtoul", x_strtoul }, { "strtoll", x_strtoll },
     { "strtoull", x_strtoull }, { "strtod", x_strtod }, { "strtof", x_strtof }, { "abs", x_abs }, { "labs", x_abs },
     { "toupper", x_toupper }, { "tolower", x_tolower }, { "isalpha", x_isalpha }, { "isdigit", x_isdigit },
@@ -4743,7 +4860,7 @@ static const xent g_x[] = {
     { "pthread_mutex_init", x_mutex_init }, { "pthread_mutex_lock", x_mutex_lock }, { "pthread_mutex_unlock", x_mutex_unlock },
     { "pthread_mutex_trylock", x_mutex_trylock }, { "pthread_mutex_destroy", x_ok }, { "pthread_cond_init", x_cond_init },
     { "pthread_cond_signal", x_cond_signal }, { "pthread_cond_broadcast", x_cond_broadcast }, { "pthread_cond_wait", x_cond_wait },
-    { "pthread_cond_timedwait", x_cond_timedwait }, { "pthread_cond_destroy", x_ok }, { "sem_init", x_sem_init },
+    { "pthread_cond_timedwait", x_cond_timedwait }, { "pthread_cond_timedwait_relative_np", x_cond_timedwait_rel }, { "pthread_cond_destroy", x_ok }, { "sem_init", x_sem_init },
     { "sem_post", x_sem_post }, { "sem_wait", x_sem_wait }, { "sem_trywait", x_sem_trywait }, { "sem_getvalue", x_sem_getvalue },
     { "sem_destroy", x_sem_destroy }, { "pthread_key_create", x_key_create }, { "pthread_key_delete", x_ok },
     { "pthread_getspecific", x_getspecific }, { "pthread_setspecific", x_setspecific }, { "pthread_create", x_pthread_create },
@@ -4763,7 +4880,7 @@ static const xent g_x[] = {
     { "inet_addr", x_inet_addr }, { "inet_ntoa", x_inet_ntoa }, { "htonl", x_htonl }, { "htons", x_htons },
     { "ntohl", x_htonl }, { "ntohs", x_htons }, { "setsockopt", x_setsockopt }, { "getsockopt", x_getsockopt },
     { "getsockname", x_getsockname }, { "getpeername", x_getpeername }, { "select", x_select }, { "poll", x_poll },
-    { "fcntl", x_fcntl }, { "ioctl", x_ioctl }, { "gethostbyname", x_gethostbyname },
+    { "fcntl", x_fcntl }, { "ioctl", x_ioctl }, { "gethostbyname", x_gethostbyname }, { "gethostbyname_r", x_gethostbyname_r },
     { "inflateInit_", x_inflateInit_ }, { "inflateInit2_", x_inflateInit2_ }, { "deflateInit_", x_deflateInit_ },
     { "deflateInit2_", x_deflateInit2_ }, { "inflate", x_inflate }, { "deflate", x_deflate },
     { "inflateReset", x_inflateReset }, { "deflateReset", x_deflateReset }, { "inflateEnd", x_inflateEnd },
@@ -4833,7 +4950,7 @@ static const xent g_x[] = {
     { "funopen", x_funopen }, { "syscall", x_syscall }, { "writev", x_writev }, { "readv", x_readv }, { "sendmsg", x_sendmsg },
     { "realpath", x_realpath }, { "epoll_create", x_epoll_create }, { "epoll_create1", x_epoll_create },
     { "epoll_ctl", x_epoll_ctl }, { "epoll_wait", x_epoll_wait }, { "epoll_pwait", x_epoll_wait },
-    { "mbrtowc", x_mbrtowc }, { "wcrtomb", x_wcrtomb }, { "mbsrtowcs", x_mbsrtowcs }, { "btowc", x_btowc }, { "wctob", x_wctob },
+    { "mbrtowc", x_mbrtowc }, { "wcrtomb", x_wcrtomb }, { "mbsrtowcs", x_mbsrtowcs }, { "mbstowcs", x_mbstowcs }, { "btowc", x_btowc }, { "wctob", x_wctob },
     { "wctype", x_wctype }, { "iswctype", x_iswctype }, { "wcscpy", x_wcscpy }, { "wmemchr", x_wmemchr }, { "wmemcmp", x_wmemcmp },
     { "wcscoll", x_wcscoll }, { "strxfrm", x_strxfrm }, { "wcsxfrm", x_wcsxfrm }, { "getwc", x_getwc }, { "fgetwc", x_getwc },
     { "putwc", x_fputwc }, { "ungetwc", x_ungetwc }, { "wcsftime", x_wcsftime }, { "swprintf", x_swprintf },
