@@ -42,9 +42,31 @@ jobs:
           xcrun metal -v >/dev/null 2>&1 || sudo xcodebuild -downloadComponent MetalToolchain || xcodebuild -downloadComponent MetalToolchain || true
           xcrun metal -v || true
           df -h /
-          brew install meson ninja pkg-config xcodegen qemu boost cmake
+          # Homebrew no longer has Intel bottles for its newest formulae: an updated brew compiled openssl, cmake and the
+          # rest from source (over 45 minutes in Tools, 2026-12-16). Keep the image's brew as it is, take meson and ninja
+          # from pip and XcodeGen from its own release, and ask brew only for what is still missing. qemu is built from
+          # Husk's own source (build_ios.sh); boost and cmake only matter when Dynarmic is not in the cache.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          PY=$(command -v python3)
+          "$PY" -m pip install --break-system-packages meson ninja || "$PY" -m pip install meson ninja || true
+          SCR=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("scripts"))')
+          export PATH="$SCR:$PATH"; echo "$SCR" >> "$GITHUB_PATH"
+          if ! command -v xcodegen >/dev/null; then
+            curl -fL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip \
+              && sudo mkdir -p /usr/local/opt/xcodegen-release && sudo unzip -q -o /tmp/xcodegen.zip -d /usr/local/opt/xcodegen-release \
+              || true
+            XB=/usr/local/opt/xcodegen-release/xcodegen/bin   # its SettingPresets sit beside it: PATH, not a symlink
+            [ -x "$XB/xcodegen" ] && { export PATH="$XB:$PATH"; echo "$XB" >> "$GITHUB_PATH"; }
+          fi
+          need=""
+          for t in meson ninja pkg-config xcodegen cmake; do command -v $t >/dev/null || need="$need $t"; done
+          [ -f build/ios-arm64/lib/.dynarmic-v3 ] || { brew list --versions boost >/dev/null 2>&1 || need="$need boost"; }
+          echo "still missing:${need:- nothing}"
+          [ -z "$need" ] || brew install $need
           # Intel Homebrew lives in /usr/local; build_gpu_ios.sh names /opt/homebrew/bin/meson and ninja
-          if [ ! -x /opt/homebrew/bin/meson ]; then sudo mkdir -p /opt/homebrew/bin; for t in meson ninja; do sudo ln -sf "$(brew --prefix)/bin/$t" /opt/homebrew/bin/$t; done; fi
+          sudo mkdir -p /opt/homebrew/bin
+          for t in meson ninja; do [ -x /opt/homebrew/bin/$t ] || sudo ln -sf "$(command -v $t)" /opt/homebrew/bin/$t; done
+          meson --version; ninja --version; xcodegen --version || true
           uname -m
           rustup target add aarch64-apple-ios
           for P in $(brew --prefix)/bin/python3 /usr/bin/python3 python3; do
