@@ -1486,25 +1486,65 @@ typedef struct { uint32_t off, info; } rel32;
 static struct a32_mapped {
     tl_lib *L;
     uint32_t strtab, symtab, syment, slide, init, init_array, init_arraysz, nsyms;
+    char stem[48];      /* the file name without folder, "lib", extension or -v7 suffix: what dlopen matches */
 } M[64];
 
-static uint32_t lookup_export(const char *nm)
+static uint32_t lookup_one(int i, const char *nm)
 {
-    if (!nm || !nm[0]) return 0;
-    for (int i = 0; i < nM; i++) {
-        uint32_t strtab = M[i].strtab, symtab = M[i].symtab, ent = M[i].syment, slide = M[i].slide;
-        uint32_t n = M[i].nsyms ? M[i].nsyms : 65536u;
-        for (uint32_t s = 1; s < n; s++) {
-            uint8_t *p = host(symtab + s * ent);
-            if (!p) break;
-            sym32 sy; memcpy(&sy, p, sizeof(sy));
-            const char *n2 = sy.name ? (const char *)host(strtab + sy.name) : NULL;
-            if (n2 && !strcmp(n2, nm) && sy.shndx) return sy.value + slide;
-        }
+    uint32_t strtab = M[i].strtab, symtab = M[i].symtab, ent = M[i].syment, slide = M[i].slide;
+    uint32_t n = M[i].nsyms ? M[i].nsyms : 65536u;
+    for (uint32_t s = 1; s < n; s++) {
+        uint8_t *p = host(symtab + s * ent);
+        if (!p) break;
+        sym32 sy; memcpy(&sy, p, sizeof(sy));
+        const char *n2 = sy.name ? (const char *)host(strtab + sy.name) : NULL;
+        if (n2 && !strcmp(n2, nm) && sy.shndx) return sy.value + slide;
     }
     return 0;
 }
+static uint32_t lookup_export(const char *nm)
+{
+    if (!nm || !nm[0]) return 0;
+    for (int i = 0; i < nM; i++) { uint32_t v = lookup_one(i, nm); if (v) return v; }
+    return 0;
+}
 uint32_t tl_a32_lookup(const char *name) { return lookup_export(name); }
+
+/* dlopen/dlsym by library. Haxe (hxcpp) games export hx_set_loader from every plugin library and hand each one the
+ * main library's hx_cffi through dlsym(dlopen("lib<name>.so"), "hx_set_loader"). A lookup across all libraries gives
+ * the first library's copy every time, so the others never get it and stop at "Could not API alloc_root"
+ * (MinoMonsters 2). A handle names one mapped library; a symbol it lacks is still looked up everywhere. */
+#define A32_LIB_HANDLE 0x1000u
+static void lib_stem(const char *path, char *out, size_t n)
+{
+    const char *b = path ? strrchr(path, '/') : NULL;
+    b = b ? b + 1 : (path ? path : "");
+    if (!strncmp(b, "lib", 3)) b += 3;
+    size_t k = strcspn(b, ".");
+    if (k >= n) k = n - 1;
+    memcpy(out, b, k); out[k] = 0;
+    static const char *sfx[] = { "-v7a", "-v7", "-x86", "-64" };
+    for (size_t j = 0; j < sizeof(sfx) / sizeof(sfx[0]); j++) {
+        size_t sl = strlen(sfx[j]);
+        if (k > sl && !strcmp(out + k - sl, sfx[j])) { out[k - sl] = 0; break; }
+    }
+}
+uint32_t tl_a32_lib_handle(const char *path)
+{
+    if (!path || !path[0]) return 0;
+    char st[48]; lib_stem(path, st, sizeof(st));
+    for (int i = 0; i < nM; i++) if (st[0] && !strcmp(M[i].stem, st)) return A32_LIB_HANDLE + (uint32_t)i;
+    return 0;
+}
+uint32_t tl_a32_lookup_in(uint32_t handle, const char *nm)
+{
+    if (!nm || !nm[0]) return 0;
+    if (handle >= A32_LIB_HANDLE && handle < A32_LIB_HANDLE + (uint32_t)nM) {
+        uint32_t v = lookup_one((int)(handle - A32_LIB_HANDLE), nm);
+        if (v) return v;
+    }
+    return lookup_export(nm);
+}
 uint32_t tl_a32_sentinel(void) { return SENTINEL; }
 static void *resolve_imp(const char *name);
 uint32_t tl_a32_import(const char *name) { return (uint32_t)(uintptr_t)resolve_imp(name); }
@@ -1657,6 +1697,7 @@ bool tl_a32_map(tl_lib *L, const char *name, uint8_t *file, size_t flen)
         .L = L, .strtab = strtab, .symtab = symtab, .syment = syment ? syment : 16,
         .slide = slide, .init = init, .init_array = init_array, .init_arraysz = init_arraysz, .nsyms = nsyms,
     };
+    lib_stem(name, M[nM].stem, sizeof(M[nM].stem));
     nM++;
     Gused = true;
     tl_log_line("a32: mapped %s at guest %#x (%u KiB), %d imports", name, base, need / 1024, Gnimp);
