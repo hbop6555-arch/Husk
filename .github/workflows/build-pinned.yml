@@ -50,7 +50,9 @@ jobs:
           PY=$(command -v python3)
           "$PY" -m pip install --break-system-packages meson ninja || "$PY" -m pip install meson ninja || true
           SCR=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("scripts"))')
-          export PATH="$SCR:$PATH"; echo "$SCR" >> "$GITHUB_PATH"
+          # only when pip's folder is not on PATH already: on these runners it is /usr/local/bin, and putting that first
+          # puts Homebrew's rustc (no iOS target) ahead of rustup's (2026-12-17 build failed with E0463 for core)
+          case ":$PATH:" in *":$SCR:"*) ;; *) export PATH="$PATH:$SCR"; echo "$SCR" >> "$GITHUB_PATH" ;; esac
           if ! command -v xcodegen >/dev/null; then
             curl -fL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip \
               && sudo mkdir -p /usr/local/opt/xcodegen-release && sudo unzip -q -o /tmp/xcodegen.zip -d /usr/local/opt/xcodegen-release \
@@ -67,6 +69,7 @@ jobs:
           sudo mkdir -p /opt/homebrew/bin
           for t in meson ninja; do [ -x /opt/homebrew/bin/$t ] || sudo ln -sf "$(command -v $t)" /opt/homebrew/bin/$t; done
           meson --version; ninja --version; xcodegen --version || true
+          which -a rustc cargo | head -4
           uname -m
           rustup target add aarch64-apple-ios
           for P in $(brew --prefix)/bin/python3 /usr/bin/python3 python3; do
