@@ -68,6 +68,18 @@ jobs:
           # Intel Homebrew lives in /usr/local; build_gpu_ios.sh names /opt/homebrew/bin/meson and ninja
           sudo mkdir -p /opt/homebrew/bin
           for t in meson ninja; do [ -x /opt/homebrew/bin/$t ] || sudo ln -sf "$(command -v $t)" /opt/homebrew/bin/$t; done
+          # project.yml only runs "qemu-img create -f qcow2 <file> 64M|16G" for two empty seed images, the same bytes
+          # every build; brew's qemu would be compiled from source here. ci/seeds holds them (from v37's IPA).
+          if ! command -v qemu-img >/dev/null; then
+            printf '%s\n' '#!/bin/sh' \
+              '# CI stand-in for qemu-img create -f qcow2 <file> 64M|16G (the seed images in project.yml)' \
+              '[ "$1" = create ] && [ "$2" = -f ] && [ "$3" = qcow2 ] || { echo "qemu-img stand-in: only create -f qcow2" >&2; exit 1; }' \
+              "case \"\$5\" in 64M|16G) cp \"$GITHUB_WORKSPACE/ci/seeds/qcow2-\$5.qcow2\" \"\$4\" ;; *) echo \"qemu-img stand-in: no seed for \$5\" >&2; exit 1 ;; esac" \
+              | sudo tee /usr/local/bin/qemu-img >/dev/null
+            sudo chmod +x /usr/local/bin/qemu-img
+            cat /usr/local/bin/qemu-img
+            qemu-img create -f qcow2 /tmp/seedcheck.qcow2 16G && cmp /tmp/seedcheck.qcow2 ci/seeds/qcow2-16G.qcow2
+          fi
           meson --version; ninja --version; xcodegen --version || true
           which -a rustc cargo | head -4
           uname -m
