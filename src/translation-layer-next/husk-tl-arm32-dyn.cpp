@@ -187,12 +187,22 @@ struct Env final : A32::UserCallbacks {
         jit->HaltExecution(HaltReason::UserDefined1);
     }
 
+    /* Code fetched from a run of zero words: a jump into empty memory. 0x00000000 is "andeq r0, r0, r0" in ARM and
+     * "movs r0, r0" twice in Thumb, so the translator never reaches the end of the block: it grew without limit (Football
+     * Heroes Online's card screen, after a call through a freed object: +370 MiB in seconds and a thread stuck for good
+     * in Dynarmic's IR passes on the chain of identities). Real code has no 64 zero words in a row; past that the fetch
+     * fails, and ExceptionRaised treats the jump like a call through a NULL pointer. */
+    std::uint32_t zrun = 0, zlast = 0, zfault = 0;
     std::optional<std::uint32_t> MemoryReadCode(A32::VAddr a) override
     {
         std::uint8_t *q = at(a, 4);
         if (!q) { bad("instruction fetch", a); return std::nullopt; }
         std::uint32_t v;
         std::memcpy(&v, q, 4);
+        if (v != 0) { zrun = 0; return v; }
+        zrun = (zrun && a >= zlast && a - zlast <= 4) ? zrun + 1 : 1;
+        zlast = a;
+        if (zrun > 64) { zfault = a; zrun = 0; return std::nullopt; }
         return v;
     }
     std::uint8_t MemoryRead8(A32::VAddr a) override { return rd<std::uint8_t>(a); }
@@ -234,7 +244,16 @@ struct Env final : A32::UserCallbacks {
          * game with it (Football Heroes Online's store: a player sprite's freed animation object, vtable slot 0). */
         {
             std::uint32_t lr = jit->Regs()[14];
-            if (pc < 0x1000 && lr >= 0x1000) {
+            bool empty = zfault && pc == zfault;     /* past a run of zero words: see MemoryReadCode */
+            if (empty) {
+                zfault = 0;
+                static std::atomic<unsigned> n_empty{0};
+                unsigned k = n_empty.fetch_add(1);
+                if (k < 8 || k % 1000 == 0)
+                    tl_log_line("a32dyn: a jump into empty memory (zero words up to %#x, lr %#x)%s (%u so far)", pc, lr,
+                                lr >= 0x1000 ? ": it returns 0 to the caller" : ": no caller to return to", k + 1);
+            }
+            if ((pc < 0x1000 || empty) && lr >= 0x1000) {
                 static std::atomic<unsigned> n_null{0};
                 unsigned k = n_null.fetch_add(1);
                 if (k < 8 || k % 1000 == 0)
