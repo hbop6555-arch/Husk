@@ -2307,6 +2307,25 @@ NAT(Message_peekData)
     return !tl_jni_pending();
 }
 
+/* MediaPlayer.start: the 3.4 framework's throws IllegalStateException unless the player is prepared, started, paused or
+ * completed (mState 3..6). Android throws nothing there: start() hands the native player's INVALID_OPERATION to the error
+ * event ("start called in state 0" is only its log line) and returns. Batman: Arkham City Lockdown's vResume starts its music
+ * player whether or not it was prepared, so coming back to the app ended its main thread (in the Poison Ivy fight). In a
+ * startable state the framework's own start() runs; otherwise the call is logged and does nothing. */
+NAT(MediaPlayer_start)
+{
+    (void)a; (void)ret;
+    if (!self) return npe("MediaPlayer");
+    jvalue st = tl_jni_get_field(self, "mState", "I");
+    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
+    if (st.i >= 3 && st.i <= 6) { dvm_fast_path_decline(); return false; }
+    static atomic_int said;
+    int k = atomic_fetch_add(&said, 1);
+    if (k < 5 || k % 500 == 0)
+        tl_log_line("javaapp: MediaPlayer.start in state %d ignored, as Android does (an error event there, not an exception) (%d so far)", st.i, k + 1);
+    return true;
+}
+
 /* VideoView: Husk plays no video. The 3.4 framework's VideoView records the source, says so in the log, posts onError from
  * setVideoURI (its own runnable, VideoView$$ExternalSyntheticLambda0), and its start() and stopPlayback() do nothing, so a game
  * that shows an intro video and waits for it to end waited forever (Flick Tennis' Rolocule logo: black screen, music playing).
@@ -2981,6 +3000,7 @@ dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
         if (!strcmp(name, "GFA_GetWordwrapPositionEx") && !strcmp(sig, "(F[I)I")) return NexusFont_GetWordwrapPositionEx;
     }
     if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
+    if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "start") && !strcmp(sig, "()V")) return MediaPlayer_start;
     if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "start") && !strcmp(sig, "()V")) return VideoView_start;
     if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "stopPlayback") && !strcmp(sig, "()V")) return VideoView_stopPlayback;
     if (!strcmp(cls, "android/widget/VideoView$$ExternalSyntheticLambda0") && !strcmp(name, "run") && !strcmp(sig, "()V")) return VideoView_lambda_run;
