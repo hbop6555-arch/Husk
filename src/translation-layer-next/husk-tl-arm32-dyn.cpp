@@ -82,6 +82,7 @@ namespace {
 constexpr std::size_t kMaxJits = 64;
 constexpr std::size_t kCodeCache = (std::size_t)24 << 20;
 constexpr std::size_t kCodeCacheMax = (std::size_t)128 << 20;     /* Dynarmic's arm64 backend takes no more */
+constexpr std::size_t kCodeCacheMin = (std::size_t)4 << 20;       /* the least a new Jit takes when the region is nearly full */
 constexpr std::size_t kRegionReserve = (std::size_t)48 << 20;     /* of the JIT region, left for the Jits of threads to come */
 constexpr std::uint64_t kRefillMs = 120000;                       /* a cache that fills again this soon is too small */
 constexpr std::uint32_t kPage = 4096;
@@ -113,6 +114,7 @@ PageTable *g_pt;
 ExclusiveMonitor *g_monitor;
 std::atomic<std::size_t> g_next_id{0};
 std::atomic<bool> g_broken{false};
+std::atomic<std::size_t> g_made{0};     /* Jits made so far */
 std::once_flag g_once;
 /* Bumped when the guest space is reset for another game (husk_native_unload): a Jit compiled for the old game's code
  * clears its cache before it runs again. */
@@ -394,6 +396,7 @@ std::unique_ptr<Env> make_env(std::size_t cache, bool *no_memory)
         return nullptr;             /* ~Env gives the id back */
     }
     g_envs[id].store(e.get());
+    g_made.fetch_add(1);
     return e;
 }
 
@@ -455,12 +458,24 @@ Env *env_for_depth(std::size_t depth)
             t_pool.v.push_back(std::move(old));
             continue;
         }
+        /* The JIT region is shared by every Jit and never given back. A game with many threads (MinoMonsters 2 had eight
+         * Jits, 192 MiB) can leave less than a full cache for the next one: that one gets a smaller cache rather than
+         * none (it grows later if it needs to, see grown). Before, the failure marked Dynarmic broken for every thread,
+         * and the interpreter they fell back to has no VFP: the game stopped drawing. */
         bool no_memory = false;
-        std::unique_ptr<Env> e = make_env(kCodeCache, &no_memory);
+        std::unique_ptr<Env> e;
+        for (std::size_t want = kCodeCache; !e && want >= kCodeCacheMin; want /= 2) {
+            no_memory = false;
+            e = make_env(want, &no_memory);
+            if (!e && !no_memory) break;
+            if (e && want < kCodeCache)
+                tl_log_line("a32dyn: the JIT region is nearly full (%zu of %zu MiB used): Jit %zu gets a %zu MiB code cache",
+                            tl_xmem_used() >> 20, tl_xmem_size() >> 20, e->id, want >> 20);
+        }
         if (!e) {
             if (no_memory) {
                 tl_log_line("a32dyn: could not create a Jit (no JIT memory?)");
-                g_broken = true;
+                if (g_made.load() == 0) g_broken = true;   /* none at all: Dynarmic cannot run here */
             }
             return nullptr;
         }
