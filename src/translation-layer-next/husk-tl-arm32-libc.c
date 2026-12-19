@@ -2920,25 +2920,38 @@ static uint32_t gl_bound(uint32_t pname)
  * vertex and index buffers again and again and appends after what it wrote last time. A fresh block each map turned everything
  * before the append point into garbage (the big stray triangles). So each mapped buffer keeps its block, a shadow of what the
  * buffer holds: the game's glBufferData and glBufferSubData on it update the shadow, and a buffer the shadow does not know yet
- * is read back from the driver once. */
-typedef struct { uint32_t name, va, size; bool valid, mapped; } glshadow;
+ * is read back from the driver once.
+ * When every slot is taken, the one mapped longest ago makes room (never one the game has mapped now); its buffer is read
+ * back if it is mapped again. Score! makes new vertex and index lists for every level and never deletes the old ones: after
+ * about 25 levels the slots were gone, every new map failed, and the pitch, built through a map, was not drawn (black). */
+typedef struct { uint32_t name, va, size, used; bool valid, mapped; } glshadow;
 #define NSHADOW 1024
 static glshadow g_shadow[NSHADOW];
+static uint32_t g_shadow_clock;                               /* under g_shadow_lk; counts maps */
 static pthread_mutex_t g_shadow_lk = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t bound_buf(uint32_t target) { return target == 0x8892 ? t_array_buf : target == 0x8893 ? t_elem_buf : 0; }
-static glshadow *shadow_of(uint32_t name, bool make)          /* under g_shadow_lk */
-{
-    glshadow *fr = NULL;
-    for (int i = 0; i < NSHADOW; i++) {
-        if (g_shadow[i].name == name) return &g_shadow[i];
-        if (!g_shadow[i].name && !fr) fr = &g_shadow[i];
-    }
-    if (make && fr) { memset(fr, 0, sizeof(*fr)); fr->name = name; return fr; }
-    return NULL;
-}
 void a32x_free(uint32_t p);
 uint32_t a32x_malloc(uint32_t n);
 static void shadow_drop(glshadow *s) { if (s->va) a32x_free(s->va); memset(s, 0, sizeof(*s)); }
+static glshadow *shadow_of(uint32_t name, bool make)          /* under g_shadow_lk */
+{
+    glshadow *fr = NULL, *old = NULL;
+    for (int i = 0; i < NSHADOW; i++) {
+        glshadow *s = &g_shadow[i];
+        if (s->name == name) return s;
+        if (!s->name) { if (!fr) fr = s; }
+        else if (!s->mapped && (!old || g_shadow_clock - s->used > g_shadow_clock - old->used)) old = s;
+    }
+    if (!make) return NULL;
+    if (!fr && old) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1)) tl_log_line("a32: glMapBufferOES: %d buffers mapped so far and none deleted; the one mapped longest ago makes room from here on", NSHADOW);
+        shadow_drop(old);
+        fr = old;
+    }
+    if (fr) { memset(fr, 0, sizeof(*fr)); fr->name = name; }
+    return fr;
+}
 /* the game's own glBufferData, glBufferSubData and glDeleteBuffers, before the driver gets them */
 static void shadow_note(const char *name, a32dyn_cpu *c)
 {
@@ -3668,6 +3681,7 @@ static void x_glMapBufferOES(a32dyn_cpu *c, void *d)
     if (name && size > 0) {
         pthread_mutex_lock(&g_shadow_lk);
         glshadow *s = shadow_of(name, true);
+        if (s) s->used = ++g_shadow_clock;
         if (s && s->size != (uint32_t)size) {
             if (s->va) a32x_free(s->va);
             s->va = a32x_malloc((uint32_t)size);
@@ -3688,7 +3702,7 @@ static void x_glMapBufferOES(a32dyn_cpu *c, void *d)
         pthread_mutex_unlock(&g_shadow_lk);
         if (!s) {
             static atomic_int full;
-            if (!atomic_exchange(&full, 1)) tl_log_line("a32: glMapBufferOES: more than %d mapped buffers; mapping fails", NSHADOW);
+            if (!atomic_exchange(&full, 1)) tl_log_line("a32: glMapBufferOES: more than %d buffers mapped at once; mapping fails", NSHADOW);
         }
     }
     c->r[0] = p;
