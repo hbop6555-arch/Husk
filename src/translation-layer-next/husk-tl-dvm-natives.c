@@ -18,9 +18,6 @@
 #include "husk-tl-bionic.h"
 #include "husk-tl-internal.h"
 #include <strings.h>
-#include <dirent.h>
-#include <CoreFoundation/CoreFoundation.h>   /* before the redirect below (also included where it is used) */
-#include "husk-tl-gc-redirect.h"   /* last: this file's malloc family is memory the collector scans */
 
 static jvalue J(int64_t v) { jvalue r; r.j = v; return r; }
 static jvalue I(int32_t v) { jvalue r; r.j = (uint32_t)v; return r; }
@@ -53,7 +50,7 @@ NAT(Object_internalClone)
         int32_t n; const uint16_t *s = chars(self, &n); c = tl_dvm_string_u16(s, n);
     } else {
         c = dvm_new_object(self->cls);
-        if (self->nfields) { c->fields = husk_gc_obj((size_t)self->nfields * sizeof(jvalue), true); memcpy(c->fields, self->fields, self->nfields * sizeof(jvalue)); c->nfields = self->nfields; }
+        if (self->nfields) { c->fields = calloc(self->nfields, sizeof(jvalue)); memcpy(c->fields, self->fields, self->nfields * sizeof(jvalue)); c->nfields = self->nfields; }
     }
     c->refs = 1u << 30;
     *ret = L(c);
@@ -300,16 +297,6 @@ NAT(System_arraycopy)
     uint32_t sl = so ? src->oarr.len : src->arr.len, dl = dobj ? dst->oarr.len : dst->arr.len;
     if (sp < 0 || dp < 0 || n < 0 || (uint32_t)sp + (uint32_t)n > sl || (uint32_t)dp + (uint32_t)n > dl)
         return dvm_throw("java/lang/ArrayIndexOutOfBoundsException", "arraycopy: src %u+%d, dst %u+%d, length %d", sl, sp, dl, dp, n);
-#if HUSK_GC
-    /* Within one array, moved a reference at a time through a general register: memmove carries them in vector registers, and one
-       whose old slot is already overwritten and whose new slot is not yet written must be somewhere the collector looks. */
-    if (so && src == dst) {
-        jobj *volatile *v = (jobj *volatile *)dst->oarr.v;
-        if (dp < sp) for (int32_t i = 0; i < n; i++) v[dp + i] = v[sp + i];
-        else if (dp > sp) for (int32_t i = n; i-- > 0;) v[dp + i] = v[sp + i];
-        return true;
-    }
-#endif
     if (so) memmove(dst->oarr.v + dp, src->oarr.v + sp, (size_t)n * sizeof(jobj *));
     else memmove((uint8_t *)dst->arr.data + (size_t)dp * dst->arr.esz, (uint8_t *)src->arr.data + (size_t)sp * src->arr.esz, (size_t)n * src->arr.esz);
     return true;
@@ -519,6 +506,57 @@ NAT(System_specialProperties)
 }
 NAT(System_setStream) { (void)self; (void)ret; (void)a; return true; }   /* setIn0/setOut0/setErr0: the Java side keeps the field */
 
+/* ================================================================== libcore's Linux-backed process information */
+
+enum { DVM_APP_UID = 10100 };
+
+static jobj *platform_record(const char *cls_name, const char *signature, const jvalue *args)
+{
+    dvm_class *c = dvm_class_of(dvm_class_named(cls_name));
+    if (!c) { dvm_throw("java/lang/NoClassDefFoundError", "%s", cls_name); return NULL; }
+    if (!dvm_ensure_init(c)) return NULL;
+    dvm_method *init = dvm_find_method(c, "<init>", signature, false);
+    if (!init) { dvm_throw("java/lang/NoSuchMethodError", "%s.<init>%s", cls_name, signature); return NULL; }
+    jobj *record = dvm_new_object(c->jc);
+    dvm_slots(record);
+    jvalue result;
+    if (!dvm_call(init, record, args, &result)) return NULL;
+    return record;
+}
+
+NAT(Linux_nativeGetuid) { (void)self; (void)a; *ret = I(DVM_APP_UID); return true; }
+NAT(Linux_getpwuid)
+{
+    (void)self;
+    int32_t uid = a[0].i;
+    if (uid != DVM_APP_UID) { *ret = L(NULL); return true; }
+    jvalue args[5] = {
+        L(dvm_new_string_utf8("u0_a100")), I(uid), I(uid),
+        L(dvm_new_string_utf8("/data")), L(dvm_new_string_utf8("/system/bin/sh"))
+    };
+    *ret = L(platform_record("android/system/StructPasswd",
+                             "(Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;)V", args));
+    return *ret != NULL;
+}
+NAT(Linux_uname)
+{
+    (void)self; (void)a;
+    jvalue args[5] = {
+        L(dvm_new_string_utf8("Linux")), L(dvm_new_string_utf8("localhost")),
+        L(dvm_new_string_utf8("6.1")), L(dvm_new_string_utf8("#1")),
+        L(dvm_new_string_utf8("aarch64"))
+    };
+    *ret = L(platform_record("android/system/StructUtsname",
+                             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                             args));
+    return *ret != NULL;
+}
+
+/* System initializes these ICU properties even when libicu_jni is unavailable. */
+NAT(ICU_getIcuVersion) { (void)self; (void)a; *ret = L(dvm_new_string_utf8("74.2")); return true; }
+NAT(ICU_getUnicodeVersion) { (void)self; (void)a; *ret = L(dvm_new_string_utf8("15.1")); return true; }
+NAT(ICU_getCldrVersion) { (void)self; (void)a; *ret = L(dvm_new_string_utf8("44.0")); return true; }
+
 /* ================================================================== VMRuntime */
 
 NAT(VMR_properties)
@@ -583,11 +621,7 @@ NAT(VMR_classPath) { UNUSED; *ret = L(dvm_new_string_utf8("")); return true; }
 
 /* ================================================================== Thread */
 
-#if HUSK_GC
-#define t_thread (*(jobj **)husk_gc_thread_slot(HUSK_GC_SLOT_THREAD))   /* where the collector sees it: thread-local variables are not scanned */
-#else
 static _Thread_local jobj *t_thread;
-#endif
 static pthread_mutex_t g_tid_lock = PTHREAD_MUTEX_INITIALIZER;
 
 jobj *dvm_current_thread(void)
@@ -731,7 +765,6 @@ typedef struct { jobj *thread; } start_arg;
 static void *thread_main(void *p)
 {
     void tl_thread_altstack(void); tl_thread_altstack();
-    husk_gc_thread();
     start_arg *s = p;
     t_thread = s->thread;
     free(s);
@@ -1682,7 +1715,7 @@ NAT(U_getAndSetInt) { (void)self; *ret = I(atomic_exchange((_Atomic int32_t *)un
 NAT(U_getAndSetLong) { (void)self; *ret = J(atomic_exchange((_Atomic int64_t *)unsafe_place(a[0].l, a[1].j, 8), a[2].j)); return true; }
 NAT(U_getAndSetObject) { (void)self; *ret = L(atomic_exchange((_Atomic(void *) *)unsafe_place(a[0].l, a[1].j, 8), a[2].l)); return true; }
 NAT(U_fence) { UNUSED; atomic_thread_fence(memory_order_seq_cst); return true; }
-NAT(U_allocateMemory) { (void)self; *ret = J((int64_t)(uintptr_t)husk_raw_malloc((size_t)a[0].j)); return true; }   /* raw bytes: no references live there */
+NAT(U_allocateMemory) { (void)self; *ret = J((int64_t)(uintptr_t)malloc((size_t)a[0].j)); return true; }
 NAT(U_freeMemory) { (void)self; (void)ret; free((void *)(uintptr_t)a[0].j); return true; }
 NAT(U_park)
 {
@@ -1866,91 +1899,6 @@ NAT(VMCL_findLoaded)
 int tl_dvm_class_path(const char **out, int max);
 NAT(VMCL_bootEntries) { UNUSED; const char *v[64]; int n = tl_dvm_class_path(v, 64); *ret = L(string_array(v, n)); return true; }
 
-/* ================================================================== charsets by name */
-
-/*
- * new String(bytes, "EUC-KR") and getBytes("Shift_JIS"): the runtime's own converters cover only UTF-8, UTF-16, Latin-1 and
- * ASCII (ICU's charset natives do not load here), so every other name threw UnsupportedEncodingException -- which games
- * catch and carry on with an empty string. Gamevil's games keep all their Korean-encoded text that way and showed blank
- * dialogue. Named charsets go through iOS's converters instead: its IANA table plus the Java names it lacks.
- */
-static CFStringEncoding java_charset(jobj *name)
-{
-    const char *n = tl_jni_string(name);
-    if (!n) return kCFStringEncodingInvalidId;
-    static const struct { const char *java; CFStringEncoding cf; } alias[] = {
-        { "KSC5601", kCFStringEncodingDOSKorean }, { "KS_C_5601-1987", kCFStringEncodingDOSKorean },
-        { "EUC-KR", kCFStringEncodingDOSKorean }, { "EUC_KR", kCFStringEncodingDOSKorean }, { "MS949", kCFStringEncodingDOSKorean },
-        { "x-windows-949", kCFStringEncodingDOSKorean }, { "CP949", kCFStringEncodingDOSKorean },
-        { "MS932", kCFStringEncodingDOSJapanese }, { "windows-31j", kCFStringEncodingDOSJapanese }, { "SJIS", kCFStringEncodingDOSJapanese },
-        { "Shift_JIS", kCFStringEncodingDOSJapanese }, { "GBK", kCFStringEncodingDOSChineseSimplif }, { "CP936", kCFStringEncodingDOSChineseSimplif },
-        { "MS936", kCFStringEncodingDOSChineseSimplif }, { "GB2312", kCFStringEncodingDOSChineseSimplif }, { "GB18030", kCFStringEncodingGB_18030_2000 },
-        { "Big5", kCFStringEncodingBig5 }, { "MS950", kCFStringEncodingDOSChineseTrad },
-        { "UTF8", kCFStringEncodingUTF8 }, { "UTF-8", kCFStringEncodingUTF8 }, { "UTF-16LE", kCFStringEncodingUTF16LE },
-        { "UTF-16BE", kCFStringEncodingUTF16BE }, { "UTF-16", kCFStringEncodingUTF16BE }, { "ISO-8859-1", kCFStringEncodingISOLatin1 },
-        { "ISO8859_1", kCFStringEncodingISOLatin1 }, { "latin1", kCFStringEncodingISOLatin1 }, { "US-ASCII", kCFStringEncodingASCII },
-        { "ASCII", kCFStringEncodingASCII },
-    };
-    for (size_t i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) if (!strcasecmp(n, alias[i].java)) return alias[i].cf;
-    CFStringRef s = CFStringCreateWithCString(NULL, n, kCFStringEncodingUTF8);
-    if (!s) return kCFStringEncodingInvalidId;
-    CFStringEncoding e = CFStringConvertIANACharSetNameToEncoding(s);
-    CFRelease(s);
-    return e;
-}
-static bool unsupported(jobj *name)
-{
-    const char *n = tl_jni_string(name);
-    return dvm_throw("java/io/UnsupportedEncodingException", "%s", n ? n : "null");
-}
-static bool decode_named(jobj *b, int32_t off, int32_t len, jobj *name, jvalue *ret)
-{
-    if (!b) return npe("bytes");
-    if (!name) return npe("charsetName");
-    if (off < 0 || len < 0 || (uint64_t)off + (uint64_t)len > b->arr.len)
-        return dvm_throw("java/lang/StringIndexOutOfBoundsException", "offset %d, count %d, length %u", off, len, b->arr.len);
-    CFStringEncoding e = java_charset(name);
-    if (e == kCFStringEncodingInvalidId) return unsupported(name);
-    const uint8_t *p = (const uint8_t *)b->arr.data + off;
-    if (e == kCFStringEncodingUTF8) { *ret = L(from_utf8(p, len)); return true; }   /* the runtime's own, with Java's replacements */
-    if (e == kCFStringEncodingISOLatin1) { *ret = L(from_bytes(b, off, len, 0)); return true; }
-    bool bom = len >= 2 && ((p[0] == 0xFE && p[1] == 0xFF) || (p[0] == 0xFF && p[1] == 0xFE));
-    CFStringRef s = CFStringCreateWithBytes(NULL, p, len, e, bom);
-    if (!s && e == kCFStringEncodingDOSKorean) s = CFStringCreateWithBytes(NULL, p, len, kCFStringEncodingEUC_KR, false);
-    if (!s) s = CFStringCreateWithBytes(NULL, p, len, kCFStringEncodingISOLatin1, false);   /* never fails: bytes as Latin-1 */
-    CFIndex n = s ? CFStringGetLength(s) : 0;
-    uint16_t *u = malloc((size_t)(n ? n : 1) * 2);
-    if (!u) { if (s) CFRelease(s); return dvm_throw("java/lang/OutOfMemoryError", "string"); }
-    if (n) CFStringGetCharacters(s, CFRangeMake(0, n), u);
-    if (s) CFRelease(s);
-    *ret = L(tl_dvm_string_u16(u, (int32_t)n));
-    free(u);
-    return true;
-}
-/* StringFactory.newStringFromBytes(byte[], String) and (byte[], int, int, String) */
-NAT(SF_fromBytesNamed) { (void)self; jobj *b = a[0].l; return decode_named(b, 0, b ? (int32_t)b->arr.len : 0, a[1].l, ret); }
-NAT(SF_fromBytesRangeNamed) { (void)self; return decode_named(a[0].l, a[1].i, a[2].i, a[3].l, ret); }
-/* String.getBytes(String) */
-NAT(String_getBytesNamed)
-{
-    jobj *name = a[0].l;
-    if (!name) return npe("charsetName");
-    CFStringEncoding e = java_charset(name);
-    if (e == kCFStringEncodingInvalidId) return unsupported(name);
-    int32_t n; const uint16_t *s = chars(self, &n);
-    CFStringRef cs = CFStringCreateWithCharacters(NULL, s, n);
-    if (!cs) return dvm_throw("java/lang/OutOfMemoryError", "string");
-    CFRange all = CFRangeMake(0, n);
-    CFIndex used = 0;
-    CFStringGetBytes(cs, all, e, '?', false, NULL, 0, &used);
-    jobj *arr = tl_jni_new_prim_array('B', (uint32_t)used);
-    if (arr && used) CFStringGetBytes(cs, all, e, '?', false, arr->arr.data, used, &used);
-    CFRelease(cs);
-    if (!arr) return dvm_throw("java/lang/OutOfMemoryError", "byte[]");
-    *ret = L(arr);
-    return true;
-}
-
 /* ================================================================== the table */
 
 typedef struct { const char *cls, *name, *sig; dvm_native_fn fn; } entry;
@@ -2025,6 +1973,12 @@ static const entry k_natives[] = {
     { "java/lang/System", "setIn0", "(Ljava/io/InputStream;)V", System_setStream },
     { "java/lang/System", "setOut0", "(Ljava/io/PrintStream;)V", System_setStream },
     { "java/lang/System", "setErr0", "(Ljava/io/PrintStream;)V", System_setStream },
+    { "libcore/io/Linux", "nativeGetuid", "()I", Linux_nativeGetuid },
+    { "libcore/io/Linux", "getpwuid", "(I)Landroid/system/StructPasswd;", Linux_getpwuid },
+    { "libcore/io/Linux", "uname", "()Landroid/system/StructUtsname;", Linux_uname },
+    { "libcore/icu/ICU", "getIcuVersion", "()Ljava/lang/String;", ICU_getIcuVersion },
+    { "libcore/icu/ICU", "getUnicodeVersion", "()Ljava/lang/String;", ICU_getUnicodeVersion },
+    { "libcore/icu/ICU", "getCldrVersion", "()Ljava/lang/String;", ICU_getCldrVersion },
 
     { "dalvik/system/VMRuntime", "getRuntime", "()Ldalvik/system/VMRuntime;", VMR_getRuntime },
     { "dalvik/system/VMRuntime", "setHiddenApiExemptions", "([Ljava/lang/String;)V", Native_noop },
@@ -2297,736 +2251,12 @@ NAT(System_load)
     return !tl_jni_pending();
 }
 
-/* Message.peekData: the framework's (from Husk 3.4) is a generated stub that returns null. Android returns the Bundle
- * given to setData, or null. Football Heroes' RGAlertView reads its title and text through it and crashed on null. */
-NAT(Message_peekData)
-{
-    (void)a;
-    if (!self) return npe("Message");
-    *ret = tl_jni_get_field(self, "data", "Landroid/os/Bundle;");
-    return !tl_jni_pending();
-}
-
-/* MediaPlayer.start: the 3.4 framework's throws IllegalStateException unless the player is prepared, started, paused or
- * completed (mState 3..6). Android throws nothing there: start() hands the native player's INVALID_OPERATION to the error
- * event ("start called in state 0" is only its log line) and returns. Batman: Arkham City Lockdown's vResume starts its music
- * player whether or not it was prepared, so coming back to the app ended its main thread (in the Poison Ivy fight). In a
- * startable state the framework's own start() runs; otherwise the call is logged and does nothing. */
-NAT(MediaPlayer_start)
-{
-    (void)a; (void)ret;
-    if (!self) return npe("MediaPlayer");
-    jvalue st = tl_jni_get_field(self, "mState", "I");
-    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
-    if (st.i >= 3 && st.i <= 6) { dvm_fast_path_decline(); return false; }
-    static atomic_int said;
-    int k = atomic_fetch_add(&said, 1);
-    if (k < 5 || k % 500 == 0)
-        tl_log_line("javaapp: MediaPlayer.start in state %d ignored, as Android does (an error event there, not an exception) (%d so far)", st.i, k + 1);
-    return true;
-}
-
-/* VideoView: Husk plays no video. The 3.4 framework's VideoView records the source, says so in the log, posts onError from
- * setVideoURI (its own runnable, VideoView$$ExternalSyntheticLambda0), and its start() and stopPlayback() do nothing, so a game
- * that shows an intro video and waits for it to end waited forever (Flick Tennis' Rolocule logo: black screen, music playing).
- *
- * Here a started video "plays" for VIDEO_MS and then ends: start() posts a runnable of that same framework class for the view,
- * with that delay, and remembers it; when one of those runs, the completion listener the view has then is told the video is
- * over. Not at once from start(), as v24 did: Flick Tennis clears its VideoView field in onCompletion and starts the view
- * again from a runnable it posted for 500 ms, which then met null (NullPointerException, RoloculeLogoController.java:34).
- * On Android the end always comes later, from the main loop. One end per playing: more start()s while it plays do nothing;
- * stopPlayback() cancels it; a start() from inside onCompletion (a game looping its video) is ignored. A runnable of that
- * class that is not one of ours is the framework's onError post and does what the framework's does. */
-#define VIDEO_MS 1500
-typedef struct { jobj *run, *view; bool cancelled; } video_play;
-static video_play g_video[8];          /* in this file's data: the collector sees both objects while they wait */
-static pthread_mutex_t g_video_lk = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local int t_video_completing;
-
-NAT(VideoView_start)
-{
-    (void)a; (void)ret;
-    if (!self) return npe("VideoView");
-    if (t_video_completing) return true;
-    pthread_mutex_lock(&g_video_lk);
-    int fr = -1;
-    for (int i = 0; i < 8; i++) {
-        if (g_video[i].view == self && !g_video[i].cancelled) { pthread_mutex_unlock(&g_video_lk); return true; }   /* playing */
-        if (!g_video[i].run && fr < 0) fr = i;
-    }
-    pthread_mutex_unlock(&g_video_lk);
-    if (fr < 0) return true;           /* eight videos waiting to end at once: this one never does */
-    tl_jclass *jc = dvm_class_named("android/widget/VideoView$$ExternalSyntheticLambda0");
-    dvm_class *c = dvm_class_of(jc);
-    dvm_method *init = c ? dvm_find_method(c, "<init>", "(Landroid/widget/VideoView;)V", false) : NULL;
-    if (!init || !dvm_ensure_init(c)) { tl_jni_clear(); return true; }
-    jobj *r = dvm_new_object(jc); dvm_slots(r);
-    jvalue p = L(self), rv;
-    if (!dvm_call(init, r, &p, &rv)) { tl_jni_clear(); return true; }
-    pthread_mutex_lock(&g_video_lk);
-    if (g_video[fr].run) { pthread_mutex_unlock(&g_video_lk); return true; }
-    g_video[fr].run = r; g_video[fr].view = self; g_video[fr].cancelled = false;
-    pthread_mutex_unlock(&g_video_lk);
-    static atomic_int said;
-    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: VideoView.start(): no video playback, so the video ends after %d ms (onCompletion)", VIDEO_MS);
-    jvalue pa[2]; pa[0] = L(r); pa[1].j = VIDEO_MS;
-    tl_jni_call(self, "postDelayed", "(Ljava/lang/Runnable;J)Z", pa);
-    if (tl_jni_pending()) {            /* not posted: forget it */
-        tl_jni_clear();
-        pthread_mutex_lock(&g_video_lk);
-        if (g_video[fr].run == r) memset(&g_video[fr], 0, sizeof(g_video[fr]));
-        pthread_mutex_unlock(&g_video_lk);
-    }
-    return true;
-}
-
-/* VideoView$$ExternalSyntheticLambda0.run(): ours ends the video; any other is the framework's onError post */
-NAT(VideoView_lambda_run)
-{
-    (void)a; (void)ret;
-    if (!self) return npe("Runnable");
-    jobj *view = NULL;
-    bool ours = false, cancelled = false;
-    pthread_mutex_lock(&g_video_lk);
-    for (int i = 0; i < 8; i++)
-        if (g_video[i].run == self) { ours = true; view = g_video[i].view; cancelled = g_video[i].cancelled; memset(&g_video[i], 0, sizeof(g_video[i])); break; }
-    pthread_mutex_unlock(&g_video_lk);
-    if (!ours) {
-        jvalue v = tl_jni_get_field(self, "f$0", "Landroid/widget/VideoView;");
-        if (tl_jni_pending() || !v.l) return !tl_jni_pending();
-        tl_jni_call((jobj *)v.l, "lambda$setVideoURI$0$android-widget-VideoView", "()V", NULL);
-        return !tl_jni_pending();
-    }
-    if (cancelled || !view) return true;
-    jvalue l = tl_jni_get_field(view, "mOnCompletion", "Landroid/media/MediaPlayer$OnCompletionListener;");
-    if (tl_jni_pending()) { tl_jni_clear(); return true; }
-    if (!l.l) return true;
-    jvalue arg; arg.j = 0; arg.l = NULL;
-    t_video_completing = 1;
-    tl_jni_call((jobj *)l.l, "onCompletion", "(Landroid/media/MediaPlayer;)V", &arg);
-    t_video_completing = 0;
-    return !tl_jni_pending();
-}
-
-/* VideoView.stopPlayback(): a video stopped before its end never ends */
-NAT(VideoView_stopPlayback)
-{
-    (void)a; (void)ret;
-    if (!self) return npe("VideoView");
-    pthread_mutex_lock(&g_video_lk);
-    for (int i = 0; i < 8; i++) if (g_video[i].view == self) g_video[i].cancelled = true;
-    pthread_mutex_unlock(&g_video_lk);
-    return true;
-}
-
-/* Google's expansion downloader library (com.google.android.vending.expansion.downloader), which a game bundles to fetch its
- * OBB from Play: startDownloadServiceIfRequired answers 0 ("no download required") only when the library's own database
- * says it downloaded and checked the files. A game that arrives with its OBB (an XAPK) starts with that database
- * empty, so the library asks for a licence check and a download, from a Play service that is not here; Batman: Arkham
- * Origins then found "no space" for a download and stopped. When the app's Android/obb/<package> holds a main expansion
- * file (Husk links the XAPK's there before the app starts), the answer is 0, as it is after a download. Otherwise the
- * library's own code runs. The class names are the library's own; an app that renamed them is not helped. */
-const char *tl_path_resolve(const char *path, char *buf, size_t n);   /* husk-tl-bionic-io.c */
-NAT(Downloader_startIfRequired)
-{
-    (void)self;
-    jobj *ctx = (jobj *)a[0].l;
-    if (!ctx) { dvm_fast_path_decline(); return false; }
-    jvalue pk = tl_jni_call(ctx, "getPackageName", "()Ljava/lang/String;", NULL);
-    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
-    const char *pkg = pk.l ? tl_jni_string(pk.l) : NULL;
-    if (!pkg || !pkg[0] || strchr(pkg, '/')) { dvm_fast_path_decline(); return false; }
-    char guest[400], buf[1100];
-    snprintf(guest, sizeof(guest), "/sdcard/Android/obb/%s", pkg);
-    const char *dir = tl_path_resolve(guest, buf, sizeof(buf));
-    bool have = false;
-    DIR *d = dir ? opendir(dir) : NULL;
-    if (d) {
-        struct dirent *e;
-        while (!have && (e = readdir(d))) {
-            size_t l = strlen(e->d_name);
-            have = l > 9 && !strncmp(e->d_name, "main.", 5) && !strcmp(e->d_name + l - 4, ".obb");
-        }
-        closedir(d);
-    }
-    if (!have) { dvm_fast_path_decline(); return false; }
-    static atomic_int said;
-    if (!atomic_exchange(&said, 1)) tl_log_line("javaapp: the expansion downloader is told nothing needs downloading: Android/obb/%s has the main file", pkg);
-    ret->j = 0;
-    return true;
-}
-
-/* Display: the 3.4 framework's answers the whole screen (husk.Native's size) for getMetrics, getSize, getWidth and the like. An
- * application window there does not get the whole screen: husk/ViewRoot insets it by the display cutout's sides (the Dynamic
- * Island in landscape: 124 pixels at each end of a 1748x804 screen) and by the system bars it has not hidden. Android answers
- * the app's own area, which is what a game sizes its GL world from: Cartoon Wars: Blade passes getMetrics() to nativeInit and
- * laid out its menus for 1748 pixels in a 1500-pixel view, so their right side and its back buttons were off the screen.
- * Here these report the screen less the insets ViewRoot gave the app's window (mWindowInsets; before its first layout, the
- * cutout's sides), as Android does; getRealSize and getRealMetrics still report the whole screen. */
-static int jint_field(jobj *o, const char *name)
-{
-    jvalue v = tl_jni_get_field(o, name, "I");
-    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
-    return v.i;
-}
-
-static int jint_call(jobj *o, const char *name)
-{
-    jvalue v = tl_jni_call(o, name, "()I", NULL);
-    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
-    return v.i;
-}
-
-static void app_insets(int *l, int *t, int *r, int *b)
-{
-    *l = *t = *r = *b = 0;
-    jvalue roots = tl_jni_get_static("husk/ViewRoot", "sRoots", "Ljava/util/ArrayList;");
-    if (tl_jni_pending()) { tl_jni_clear(); roots.l = NULL; }
-    int n = roots.l ? jint_call((jobj *)roots.l, "size") : 0;
-    for (int i = 0; i < n; i++) {
-        jvalue ix; ix.j = 0; ix.i = i;
-        jvalue v = tl_jni_call((jobj *)roots.l, "get", "(I)Ljava/lang/Object;", &ix);
-        if (tl_jni_pending()) { tl_jni_clear(); break; }
-        if (!v.l) continue;
-        jvalue lp = tl_jni_get_field((jobj *)v.l, "mLp", "Landroid/view/WindowManager$LayoutParams;");
-        if (tl_jni_pending()) { tl_jni_clear(); continue; }
-        if (!lp.l) continue;
-        int type = jint_field((jobj *)lp.l, "type");
-        if (type != 1 && type != 2) continue;              /* an application window, as computeInsets tells them */
-        jvalue wi = tl_jni_get_field((jobj *)v.l, "mWindowInsets", "Landroid/view/WindowInsets;");
-        if (tl_jni_pending()) { tl_jni_clear(); wi.l = NULL; }
-        if (!wi.l) break;                                  /* not laid out yet */
-        jvalue sys = tl_jni_get_field((jobj *)wi.l, "mSystem", "Landroid/graphics/Insets;");
-        if (tl_jni_pending()) { tl_jni_clear(); sys.l = NULL; }
-        if (!sys.l) break;
-        *l = jint_field((jobj *)sys.l, "left"); *t = jint_field((jobj *)sys.l, "top");
-        *r = jint_field((jobj *)sys.l, "right"); *b = jint_field((jobj *)sys.l, "bottom");
-        return;
-    }
-    jvalue c;
-    if (!tl_dvm_call_static("husk/ViewRoot", "cutout", "()Landroid/view/DisplayCutout;", NULL, &c)) { tl_jni_clear(); return; }
-    if (!c.l) return;
-    *l = jint_call((jobj *)c.l, "getSafeInsetLeft"); *t = jint_call((jobj *)c.l, "getSafeInsetTop");
-    *r = jint_call((jobj *)c.l, "getSafeInsetRight");
-}
-
-static void screen_size(int *w, int *h)
-{
-    jvalue r;
-    *w = tl_dvm_call_static("husk/Native", "screenWidth", "()I", NULL, &r) ? r.i : 0;
-    if (tl_jni_pending()) tl_jni_clear();
-    *h = tl_dvm_call_static("husk/Native", "screenHeight", "()I", NULL, &r) ? r.i : 0;
-    if (tl_jni_pending()) tl_jni_clear();
-}
-
-static void app_size(int *w, int *h)
-{
-    int l, t, r, b;
-    screen_size(w, h);
-    app_insets(&l, &t, &r, &b);
-    if (*w - l - r > 0) *w -= l + r;
-    if (*h - t - b > 0) *h -= t + b;
-    static atomic_int said;
-    if ((l || t || r || b) && !atomic_exchange(&said, 1))
-        tl_log_line("javaapp: the display's size is the app's area, %dx%d (the screen less its window's insets %d,%d,%d,%d), as on Android", *w, *h, l, t, r, b);
-}
-
-static void set_int_field(jobj *o, const char *name, int v)
-{
-    jvalue x; x.j = 0; x.i = v;
-    tl_jni_set_field(o, name, "I", x);
-    if (tl_jni_pending()) tl_jni_clear();
-}
-
-NAT(Display_getMetrics)
-{
-    (void)self; (void)ret;
-    jobj *dm = (jobj *)a[0].l;
-    if (!dm) return npe("DisplayMetrics");
-    tl_jni_call(dm, "setToDefaults", "()V", NULL);
-    if (tl_jni_pending()) return false;
-    int w, h;
-    app_size(&w, &h);
-    if (w > 0 && h > 0) { set_int_field(dm, "widthPixels", w); set_int_field(dm, "heightPixels", h); }
-    return true;
-}
-
-NAT(Display_getSize)
-{
-    (void)self; (void)ret;
-    jobj *p = (jobj *)a[0].l;
-    if (!p) return npe("Point");
-    int w, h;
-    app_size(&w, &h);
-    set_int_field(p, "x", w); set_int_field(p, "y", h);
-    return true;
-}
-
-NAT(Display_getRealSize)
-{
-    (void)self; (void)ret;
-    jobj *p = (jobj *)a[0].l;
-    if (!p) return npe("Point");
-    int w, h;
-    screen_size(&w, &h);
-    set_int_field(p, "x", w); set_int_field(p, "y", h);
-    return true;
-}
-
-NAT(Display_getRectSize)
-{
-    (void)self; (void)ret;
-    jobj *rc = (jobj *)a[0].l;
-    if (!rc) return npe("Rect");
-    int w, h;
-    app_size(&w, &h);
-    set_int_field(rc, "left", 0); set_int_field(rc, "top", 0); set_int_field(rc, "right", w); set_int_field(rc, "bottom", h);
-    return true;
-}
-
-/* Display.getRotation: the framework's (Husk 3.4) is always 0, natural portrait. A phone showing a landscape game is turned by 90 or
- * 270 on Android, and games remap the motion sensors' portrait axes by it: Lockdown read 0, kept the axes, and in landscape saw the
- * phone rolled far to one side, so every batarang flew left. The answer follows the iPhone's interface orientation; a landscape
- * screen whose orientation is not known yet (or not turned yet) is taken as iOS's usual one, landscapeRight = ROTATION_90. */
-int tl_ui_rotation(void);
-NAT(Display_getRotation)
-{
-    (void)self; (void)a;
-    int w, h, r = tl_ui_rotation();
-    screen_size(&w, &h);
-    if (w > h) { if (r != 1 && r != 3) r = 1; }
-    else if (r != 2) r = 0;
-    static atomic_int said;
-    if (!atomic_exchange(&said, 1))
-        tl_log_line("javaapp: Display.getRotation answers %d (the screen is %dx%d, turned %d degrees), as Android does", r, w, h, r * 90);
-    ret->j = 0; ret->i = r;
-    return true;
-}
-NAT(Display_getWidth) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = w; return true; }
-NAT(Display_getHeight) { (void)self; (void)a; int w, h; app_size(&w, &h); ret->j = 0; ret->i = h; return true; }
-
-/* StateSet.stateSetMatches(spec, state), with a null spec matching nothing instead of throwing: any state-set constant the
- * framework left null (see after_view_clinit in husk-tl-arm32-na.c) that a drawable was built with before it was filled in
- * would otherwise end the app. Otherwise as the framework's: a null state matches a null or wildcard spec; a 0 in the spec
- * matches the rest; a positive id must be in the state, a negative one must not. */
-NAT(StateSet_matches)
-{
-    (void)self;
-    jobj *spec = (jobj *)a[0].l, *state = (jobj *)a[1].l;
-    ret->j = 0;
-    const int32_t *sp = spec ? (const int32_t *)spec->arr.data : NULL;
-    uint32_t sn = spec ? spec->arr.len : 0;
-    if (!state) { ret->z = !spec || sn == 0 || sp[0] == 0; return true; }
-    if (!spec) { ret->z = 0; return true; }
-    const int32_t *st = (const int32_t *)state->arr.data;
-    uint32_t tn = state->arr.len;
-    for (uint32_t i = 0; i < sn; i++) {
-        int32_t s = sp[i];
-        if (s == 0) { ret->z = 1; return true; }
-        bool must = s > 0, found = false;
-        int32_t v = must ? s : -s;
-        for (uint32_t k = 0; k < tn; k++) { if (st[k] == 0) break; if (st[k] == v) { found = true; break; } }
-        if (must != found) { ret->z = 0; return true; }
-    }
-    ret->z = 1;
-    return true;
-}
-
-/* Gamevil's NexusFont (Soccer Superstars) without its garbage. The game's native code calls GFA_SetString and then
- * GFA_GetWordwrapPositionEx for every label, every frame, and both cut Strings with substring: v20's allocation sampler
- * charged them ~35,000 Strings a second, and with no collector Husk's memory grew from 0.6 to 2.8 GiB in five minutes until
- * iOS killed the game. Same results, no new Strings:
- * - GFA_SetString(s, n): g_strConv = s, or s.substring(0, n) when 0 < n < s.length(). The texts come from NewStringUTF,
- *   whose cache hands back the same String for the same text, so each (s, n) substring is made once and remembered.
- *   (Strings are never freed, so the remembered ones stay valid; a collector would have to treat this table as roots.)
- * - GFA_GetWordwrapPositionEx(width, out): the game's loop breaks g_strConv into lines with Paint.breakText(String) and
- *   then continues on substring(break, length); here breakText(CharSequence, start, end, ...) walks the same text by
- *   index, giving the same breaks (Husk's breakText(String) is that call from 0). */
-#define NEXUS "com/gamevil/nexus2/NexusFont"
-static struct { jobj *s; int32_t n; jobj *sub; } g_nexus_memo[4096];
-static pthread_mutex_t g_nexus_lk = PTHREAD_MUTEX_INITIALIZER;
-/* The same prefix by its text: v21 on the phone still made ~500 to 3,500 substrings a second in a match, because the
- * String the game passes is a different object from frame to frame (a label it rebuilds) or collides in the table above,
- * while the text itself repeats. Same characters, same String: a label redrawn every frame costs one String, once. */
-#define NEXUS_TEXT 8192
-static struct { uint32_t h; int32_t n; jobj *sub; } g_nexus_text[NEXUS_TEXT];
-static jobj *nexus_prefix_by_text(jobj *s, int32_t n)
-{
-    int32_t len = 0;
-    const uint16_t *c = tl_dvm_string_chars(s, &len);
-    if (!c || n > len) return NULL;
-    uint32_t h = 2166136261u;
-    for (int32_t i = 0; i < n; i++) { h ^= c[i]; h *= 16777619u; }
-    h ^= (uint32_t)n;
-    jobj *hit = NULL; int free_slot = -1;
-    pthread_mutex_lock(&g_nexus_lk);
-    for (int k = 0; k < 4 && !hit; k++) {
-        int slot = (int)((h + (uint32_t)k) & (NEXUS_TEXT - 1));
-        if (!g_nexus_text[slot].sub) { if (free_slot < 0) free_slot = slot; continue; }
-        if (g_nexus_text[slot].h != h || g_nexus_text[slot].n != n) continue;
-        int32_t m = 0;
-        const uint16_t *e = tl_dvm_string_chars(g_nexus_text[slot].sub, &m);
-        if (e && m == n && !memcmp(e, c, (size_t)n * 2)) hit = g_nexus_text[slot].sub;
-    }
-    pthread_mutex_unlock(&g_nexus_lk);
-    if (hit) return hit;
-    jobj *sub = tl_dvm_string_u16(c, n);
-    if (!sub) return NULL;
-    pthread_mutex_lock(&g_nexus_lk);
-    int slot = free_slot >= 0 ? free_slot : (int)(h & (NEXUS_TEXT - 1));   /* a full run of four: the old entry is dropped (it stays allocated) */
-    g_nexus_text[slot].h = h; g_nexus_text[slot].n = n; g_nexus_text[slot].sub = sub;
-    pthread_mutex_unlock(&g_nexus_lk);
-    return sub;
-}
-NAT(NexusFont_SetString)
-{
-    (void)self;
-    jobj *s = a[0].l; int32_t n = a[1].i;
-    jvalue v; v.l = s;
-    if (n > 0) {
-        if (!s) return npe("String");
-        int32_t len = tl_jni_call(s, "length", "()I", NULL).i;
-        if (tl_jni_pending()) return false;
-        if (n < len) {
-            uintptr_t h = (((uintptr_t)s >> 4) * 31u + (uint32_t)n) & 4095u;
-            jobj *sub = NULL;
-            pthread_mutex_lock(&g_nexus_lk);
-            if (g_nexus_memo[h].s == s && g_nexus_memo[h].n == n) sub = g_nexus_memo[h].sub;
-            pthread_mutex_unlock(&g_nexus_lk);
-            if (!sub) sub = nexus_prefix_by_text(s, n);
-            if (!sub) {
-                jvalue ab[2]; ab[0].i = 0; ab[1].i = n;
-                sub = tl_jni_call(s, "substring", "(II)Ljava/lang/String;", ab).l;
-                if (tl_jni_pending()) return false;
-            }
-            if (sub) {
-                pthread_mutex_lock(&g_nexus_lk);
-                g_nexus_memo[h].s = s; g_nexus_memo[h].n = n; g_nexus_memo[h].sub = sub;
-                pthread_mutex_unlock(&g_nexus_lk);
-            }
-            v.l = sub;
-        }
-    }
-    tl_jni_set_static(NEXUS, "g_strConv", "Ljava/lang/String;", v);
-    (void)ret;
-    return !tl_jni_pending();
-}
-static int32_t nexus_break(jobj *paint, jobj *s, int32_t start, int32_t end, float width)
-{
-    jvalue b[6]; memset(b, 0, sizeof(b));
-    b[0].l = s; b[1].i = start; b[2].i = end; b[3].z = 1; b[4].f = width; b[5].l = NULL;
-    return tl_jni_call(paint, "breakText", "(Ljava/lang/CharSequence;IIZF[F)I", b).i;
-}
-NAT(NexusFont_GetWordwrapPositionEx)
-{
-    (void)self;
-    float width = a[0].f; jobj *out = a[1].l;
-    jobj *s = tl_jni_get_static(NEXUS, "g_strConv", "Ljava/lang/String;").l;
-    jobj *paint = tl_jni_get_static(NEXUS, "g_gfaPaint", "Landroid/graphics/Paint;").l;
-    if (tl_jni_pending()) return false;
-    if (!s) return npe("g_strConv");
-    if (!paint) return npe("g_gfaPaint");
-    int32_t len = tl_jni_call(s, "length", "()I", NULL).i;
-    if (tl_jni_pending()) return false;
-    int32_t start = 0, rem = len, lines = 0, total = 0;
-    int32_t b = nexus_break(paint, s, 0, len, width);
-    if (tl_jni_pending()) return false;
-    while (rem > 0 && b > 0 && b < rem) {             /* the game's own loop, by index instead of by substring */
-        b = nexus_break(paint, s, start, len, width);
-        if (tl_jni_pending()) return false;
-        start += b; rem = len - start; total += b;
-        if (out && out->kind == TL_K_PRIM_ARRAY && out->arr.esz == 4 && (uint32_t)lines < out->arr.len) ((int32_t *)out->arr.data)[lines] = total;
-        lines++;
-    }
-    ret->i = lines;
-    return true;
-}
-
-/* ConnectivityManager.getActiveNetworkInfo / getNetworkInfo: the framework's (from Husk 3.4) makes a new NetworkInfo on every
- * call, and NetworkInfo holds no state (Object.<init> only; every getter is a constant: connected, WIFI). Football Heroes PRO
- * and Online poll it from native code all the time (PROActivity.IsConnected and IsConnectedWifi: on Android in BlueStacks,
- * ~700 objects a second at the menus, nearly all of the game's Java allocation there); with no collector each poll was an
- * object kept for good. One shared NetworkInfo answers every call. */
-static jobj *g_netinfo;
-static pthread_mutex_t g_netinfo_lk = PTHREAD_MUTEX_INITIALIZER;
-static jobj *shared_netinfo(void)
-{
-    pthread_mutex_lock(&g_netinfo_lk);
-    if (!g_netinfo) {
-        jobj *o = tl_jni_new_object(tl_jni_class("android/net/NetworkInfo"));
-        if (o) {
-            tl_jni_call(o, "<init>", "()V", NULL);
-            if (tl_jni_pending()) tl_jni_clear();
-            g_netinfo = o;
-        }
-    }
-    jobj *o = g_netinfo;
-    pthread_mutex_unlock(&g_netinfo_lk);
-    return o;
-}
-NAT(CM_getActiveNetworkInfo) { (void)self; (void)a; *ret = L(shared_netinfo()); return true; }
-NAT(CM_getNetworkInfoNetwork) { (void)self; (void)a; *ret = L(shared_netinfo()); return true; }
-/* by type: Wi-Fi (1) is the one network there is; any other type has none, as the framework's own answer says */
-NAT(CM_getNetworkInfoType) { (void)self; *ret = L(a[0].i == 1 ? shared_netinfo() : NULL); return true; }
-
-/* husk/GooglePackages.signature() (Husk's own framework, from the 3.4 dex: Java edits do not apply) builds a new Signature from
- * Google's 2.2 KB hex certificate on every getPackageInfo(GET_SIGNATURES): ~1,100 Strings each time, and Google's client
- * libraries ask several times a second (Football Heroes PRO: 5,500 Strings in 3 s). Signatures do not change: one is made, once. */
-static const char g_google_cert[] =
-    "308204433082032ba003020102020900c2e08746644a308d300d06092a864886f70d01010405003074310b3009060355040613025553311330110603"
-    "550408130a43616c69666f726e6961311630140603550407130d4d6f756e7461696e205669657731143012060355040a130b476f6f676c6520496e63"
-    "2e3110300e060355040b1307416e64726f69643110300e06035504031307416e64726f6964301e170d3038303832313233313333345a170d33363031"
-    "30373233313333345a3074310b3009060355040613025553311330110603550408130a43616c69666f726e6961311630140603550407130d4d6f756e"
-    "7461696e205669657731143012060355040a130b476f6f676c6520496e632e3110300e060355040b1307416e64726f69643110300e06035504031307"
-    "416e64726f696430820120300d06092a864886f70d01010105000382010d00308201080282010100ab562e00d83ba208ae0a966f124e29da11f2ab56"
-    "d08f58e2cca91303e9b754d372f640a71b1dcb130967624e4656a7776a92193db2e5bfb724a91e77188b0e6a47a43b33d9609b77183145ccdf7b2e58"
-    "6674c9e1565b1f4c6a5955bff251a63dabf9c55c27222252e875e4f8154a645f897168c0b1bfc612eabf785769bb34aa7984dc7e2ea2764cae8307d8"
-    "c17154d7ee5f64a51a44a602c249054157dc02cd5f5c0e55fbef8519fbe327f0b1511692c5a06f19d18385f5c4dbc2d6b93f68cc2979c70e18ab9386"
-    "6b3bd5db8999552a0e3b4c99df58fb918bedc182ba35e003c1b4b10dd244a8ee24fffd333872ab5221985edab0fc0d0b145b6aa192858e79020103a3"
-    "81d93081d6301d0603551d0e04160414c77d8cc2211756259a7fd382df6be398e4d786a53081a60603551d2304819e30819b8014c77d8cc221175625"
-    "9a7fd382df6be398e4d786a5a178a4763074310b3009060355040613025553311330110603550408130a43616c69666f726e69613116301406035504"
-    "07130d4d6f756e7461696e205669657731143012060355040a130b476f6f676c6520496e632e3110300e060355040b1307416e64726f69643110300e"
-    "06035504031307416e64726f6964820900c2e08746644a308d300c0603551d13040530030101ff300d06092a864886f70d010104050003820101006d"
-    "d252ceef85302c360aaace939bcff2cca904bb5d7a1661f8ae46b2994204d0ff4a68c7ed1a531ec4595a623ce60763b167297a7ae35712c407f208f0"
-    "cb109429124d7b106219c084ca3eb3f9ad5fb871ef92269a8be28bf16d44c8d9a08e6cb2f005bb3fe2cb96447e868e731076ad45b33f6009ea19c161"
-    "e62641aa99271dfd5228c5c587875ddb7f452758d661f6cc0cccb7352e424cc4365c523532f7325137593c4ae341f4db41edda0d0b1071a7c440f0fe"
-    "9ea01cb627ca674369d084bd2fd911ff06cdbf2cfa10dc0f893ae35762919048c7efc64c7144178342f70581c9de573af55b390dd7fdb9418631895d"
-    "5f759f30112687ff621410c069308a";
-static jobj *g_google_sig;
-static pthread_mutex_t g_google_sig_lk = PTHREAD_MUTEX_INITIALIZER;
-NAT(GooglePackages_signature)
-{
-    (void)self; (void)a;
-    pthread_mutex_lock(&g_google_sig_lk);
-    if (!g_google_sig) {
-        jobj *o = tl_jni_new_object(tl_jni_class("android/content/pm/Signature"));
-        if (o) {
-            jvalue arg = { .l = tl_jni_new_string(g_google_cert) };
-            tl_jni_call(o, "<init>", "(Ljava/lang/String;)V", &arg);
-            if (tl_jni_pending()) { tl_jni_clear(); o = NULL; }
-            g_google_sig = o;
-        }
-    }
-    jobj *o = g_google_sig;
-    pthread_mutex_unlock(&g_google_sig_lk);
-    if (!o) { dvm_fast_path_decline(); return false; }   /* could not make it: the framework's own code runs */
-    *ret = L(o);
-    return true;
-}
-
-/* Activity.dispatchTouchEvent. For every activity, Activity.onTouchEvent gets the touch from the corner of the app's content
- * (see below). For HVS's Unreal Engine 3 activity (com.hvs.UE3JavaApp: Batman: Arkham City Lockdown), also: the engine
- * reads every touch in Activity.onTouchEvent, which Android calls only when no view took the touch. In the v28 test a view took
- * them from some point on (the views split the events to a child), and the batcave's buttons and its way out stopped
- * answering. The game's own views are its GL surface, a keyboard field and a web view, and onTouchEvent ignores touches while
- * either of those two is open, so here the views get the touch as before and the engine gets it too. The first time a view
- * takes a touch-down, the view tree is logged, to show which one. */
-static void touch_tree(jobj *v, int depth, char *out, size_t n)
-{
-    if (!v || depth > 6 || strlen(out) + 80 > n) return;
-    jvalue vis = tl_jni_call(v, "getVisibility", "()I", NULL), clk = tl_jni_call(v, "isClickable", "()Z", NULL);
-    if (tl_jni_pending()) { tl_jni_clear(); return; }
-    size_t l = strlen(out);
-    snprintf(out + l, n - l, "%s%s%s%s", l ? " " : "", tl_jni_class_name(v), vis.i ? "(hidden)" : "", clk.z ? "(clickable)" : "");
-    tl_jclass *vg = tl_jni_class("android/view/ViewGroup");
-    if (!vg || !dvm_instance_of(v, vg)) return;
-    int k = tl_jni_call(v, "getChildCount", "()I", NULL).i;
-    if (tl_jni_pending()) { tl_jni_clear(); return; }
-    l = strlen(out); snprintf(out + l, n - l, " [");
-    for (int i = 0; i < k && i < 12; i++) {
-        jvalue ai[1]; ai[0].j = 0; ai[0].i = i;
-        jvalue c = tl_jni_call(v, "getChildAt", "(I)Landroid/view/View;", ai);
-        if (tl_jni_pending()) { tl_jni_clear(); break; }
-        touch_tree((jobj *)c.l, depth + 1, out, n);
-    }
-    l = strlen(out); snprintf(out + l, n - l, " ]");
-}
-NAT(Activity_dispatchTouchEvent)
-{
-    static tl_jclass *hvs;
-    if (!hvs) hvs = tl_jni_class("com/hvs/UE3JavaApp");
-    jobj *ev = (jobj *)a[0].l;
-    if (!self || !ev) { dvm_fast_path_decline(); return false; }
-    bool is_hvs = hvs && dvm_instance_of(self, hvs);
-    int act = tl_jni_call(ev, "getActionMasked", "()I", NULL).i;
-    if (tl_jni_pending()) { tl_jni_clear(); dvm_fast_path_decline(); return false; }
-    if (act == 0) { tl_jni_call(self, "onUserInteraction", "()V", NULL); if (tl_jni_pending()) tl_jni_clear(); }
-    jvalue win = tl_jni_call(self, "getWindow", "()Landroid/view/Window;", NULL);
-    if (tl_jni_pending()) { tl_jni_clear(); win.l = NULL; }
-    bool took = false;
-    if (win.l) {
-        jvalue e1[1]; e1[0].l = ev;
-        took = tl_jni_call((jobj *)win.l, "superDispatchTouchEvent", "(Landroid/view/MotionEvent;)Z", e1).z;
-        if (tl_jni_pending()) { tl_jni_clear(); took = false; }
-    }
-    /* any other activity: as Android, the activity's onTouchEvent only gets what no view took */
-    if (took && !is_hvs) { ret->j = 0; ret->z = true; return true; }
-    static atomic_int said;
-    if (took && act == 0 && atomic_fetch_add(&said, 1) < 2) {
-        jvalue dv = tl_jni_call((jobj *)win.l, "getDecorView", "()Landroid/view/View;", NULL);
-        if (tl_jni_pending()) { tl_jni_clear(); dv.l = NULL; }
-        char tree[1600] = "";
-        touch_tree((jobj *)dv.l, 0, tree, sizeof(tree));
-        tl_log_line("javaapp: a view took a touch before the game's engine (it gets it as well); the views: %s", tree);
-    }
-    /* Activity.onTouchEvent gets the event in the window's coordinates. On Android an old app's window is the app's area, so
-     * (0,0) is the corner of its content. Here the window is the whole screen and the content sits inside the insets
-     * (124 px from the left on the iPhone 17 Pro), where the game's picture is drawn; the engine reads x in its own 1500 px
-     * surface, so every tap landed 124 px right of the finger (v29 test: the batcave's Select buttons and the way back at
-     * the left edge missed, big buttons still worked). The event is moved to the content's corner for the engine, then back. */
-    int ox = 0, oy = 0;
-    if (win.l) {
-        jvalue id[1]; id[0].j = 0; id[0].i = 0x01020002;                  /* android.R.id.content */
-        jvalue cv = tl_jni_call((jobj *)win.l, "findViewById", "(I)Landroid/view/View;", id);
-        if (tl_jni_pending()) { tl_jni_clear(); cv.l = NULL; }
-        jobj *loc = cv.l ? tl_jni_new_prim_array('I', 2) : NULL;
-        if (loc) {
-            jvalue la[1]; la[0].l = loc;
-            tl_jni_call((jobj *)cv.l, "getLocationInWindow", "([I)V", la);
-            if (tl_jni_pending()) tl_jni_clear();
-            else { const int32_t *p = loc->arr.data; ox = p[0]; oy = p[1]; }
-            tl_jni_unref(loc);
-        }
-    }
-    if (ox || oy) {
-        static atomic_int said_off;
-        if (!atomic_exchange(&said_off, 1))
-            tl_log_line("javaapp: the game's content starts at %d,%d in the window: its touches are given from there, as in an Android window", ox, oy);
-        jvalue o[2] = { F((float)-ox), F((float)-oy) };
-        tl_jni_call(ev, "offsetLocation", "(FF)V", o);
-        if (tl_jni_pending()) { tl_jni_clear(); ox = oy = 0; }
-    }
-    jvalue e2[1]; e2[0].l = ev;
-    jvalue r = tl_jni_call(self, "onTouchEvent", "(Landroid/view/MotionEvent;)Z", e2);
-    if (tl_jni_pending()) { tl_jni_clear(); r.z = false; }
-    if (ox || oy) {
-        jvalue o[2] = { F((float)ox), F((float)oy) };
-        tl_jni_call(ev, "offsetLocation", "(FF)V", o);
-        if (tl_jni_pending()) tl_jni_clear();
-    }
-    ret->j = 0; ret->z = took || r.z;
-    return true;
-}
-
-/* Batman: Arkham City Lockdown's batsuits, all given offline. The Google Play store is gone; the game's package (husk v2 xapk)
- * already turns a Purchase into vPushContentPurchased(sku). The suits' product ids are in the expansion file's packages
- * (com.wb.ArkhamCity.<suit>; the game lower-cases them before a purchase, and the engine took "com.wb.arkhamcity.batman1970"
- * in the v29 test). The game asks Google to restore its purchases at every start: that answer, and any one Purchase, now
- * hand the engine every suit. WayneBucks (a currency) are left alone. */
-static const char *const k_lockdown_suits[] = {
-    "batman", "batman1970", "batmanyearone", "batmanearthone", "batmandarkknight", "batmanbeyond", "batmaninc", "brucewayne",
-    "animatedbatmanskin1",
-};
-static void lockdown_give_suits(jobj *app, const char *why)
-{
-    tl_jclass *hvs = tl_jni_class("com/hvs/UE3JavaApp");
-    if (!app || !hvs || !dvm_instance_of(app, hvs)) return;
-    int n = 0;
-    for (size_t i = 0; i < sizeof(k_lockdown_suits) / sizeof(k_lockdown_suits[0]); i++) {
-        char sku[96];
-        snprintf(sku, sizeof(sku), "com.wb.arkhamcity.%s", k_lockdown_suits[i]);
-        jvalue a3[3];
-        a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
-        a3[1].j = 0; a3[1].i = 1;
-        a3[2].j = 0; a3[2].l = tl_jni_new_string(sku);
-        tl_jni_call(app, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
-        if (tl_jni_pending()) { tl_jni_clear(); break; }
-        n++;
-    }
-    tl_log_line("javaapp: Lockdown: %d batsuits given to the game (%s)", n, why);
-}
-/* com.wb.goog.ArkhamCity.UE3JavaApp_GooglePlay$3.run: the restore, posted to the main thread, which would ask Google Play */
-NAT(Lockdown_restore_run)
-{
-    (void)a; (void)ret;
-    jvalue outer = tl_jni_get_field(self, "this$0", "Lcom/wb/goog/ArkhamCity/UE3JavaApp_GooglePlay;");
-    if (tl_jni_pending()) { tl_jni_clear(); outer.l = NULL; }
-    if (!outer.l) { dvm_fast_path_decline(); return false; }
-    lockdown_give_suits((jobj *)outer.l, "the game's restore of its purchases");
-    return true;
-}
-/* com.hvs.UE3JavaApp.vPushContentPurchased(sku): the bought item, then, for a suit, every suit. Anything else bought in the
- * store is a WayneTech points pack (ArkhamMenuPurchaseWTPoints, packs A/B/C): its points come from the pack the player
- * touched (the script's PointAmount; on Android the native GetPurchaseAmountByProductString only gives the price label "0.0"),
- * so the purchase is told LOCKDOWN_WT_TIMES times. The save cannot be edited instead: UArkhamPlayerSaveData::CheckSumData
- * keeps a CRC of the whole serialized object in it. */
-#define LOCKDOWN_WT_TIMES 10
-static bool lockdown_is_suit(const char *sku)
-{
-    const char *p = strstr(sku, "arkhamcity.");
-    if (!p) return false;
-    p += strlen("arkhamcity.");
-    for (size_t i = 0; i < sizeof(k_lockdown_suits) / sizeof(k_lockdown_suits[0]); i++) if (!strcmp(p, k_lockdown_suits[i])) return true;
-    return false;
-}
-NAT(Lockdown_push_purchased)
-{
-    jobj *skuo = (jobj *)a[0].l;
-    const char *sku = skuo ? tl_jni_string(skuo) : NULL;
-    if (!self || !sku) { dvm_fast_path_decline(); return false; }
-    bool suit = lockdown_is_suit(sku);
-    int times = suit ? 1 : LOCKDOWN_WT_TIMES;
-    for (int i = 0; i < times; i++) {
-        jvalue a3[3];
-        a3[0].j = 0; a3[0].l = tl_jni_new_string("ArkhamCity");
-        a3[1].j = 0; a3[1].i = 1;
-        a3[2].j = 0; a3[2].l = skuo;
-        tl_jni_call(self, "NativeCallback_ContentPurchased", "(Ljava/lang/String;ILjava/lang/String;)V", a3);
-        if (tl_jni_pending()) { tl_jni_clear(); break; }
-    }
-    if (suit) lockdown_give_suits(self, sku);
-    else tl_log_line("javaapp: Lockdown: %s bought: told to the game %d times (WayneTech points)", sku, times);
-    ret->j = 0;
-    return true;
-}
-
 dvm_native_fn dvm_fast_path(const char *cls, const char *name, const char *sig)
 {
-    if (!strcmp(cls, "com/wb/goog/ArkhamCity/UE3JavaApp_GooglePlay$3") && !strcmp(name, "run") && !strcmp(sig, "()V"))
-        return Lockdown_restore_run;
-    if (!strcmp(cls, "com/hvs/UE3JavaApp") && !strcmp(name, "vPushContentPurchased") && !strcmp(sig, "(Ljava/lang/String;)V"))
-        return Lockdown_push_purchased;
-    if (!strcmp(cls, "android/app/Activity") && !strcmp(name, "dispatchTouchEvent") && !strcmp(sig, "(Landroid/view/MotionEvent;)Z"))
-        return Activity_dispatchTouchEvent;
-    if (!strcmp(cls, "husk/GooglePackages") && !strcmp(name, "signature") && !strcmp(sig, "()Landroid/content/pm/Signature;"))
-        return GooglePackages_signature;
-    if (!strcmp(cls, "android/net/ConnectivityManager")) {
-        if (!strcmp(name, "getActiveNetworkInfo") && !strcmp(sig, "()Landroid/net/NetworkInfo;")) return CM_getActiveNetworkInfo;
-        if (!strcmp(name, "getNetworkInfo") && !strcmp(sig, "(I)Landroid/net/NetworkInfo;")) return CM_getNetworkInfoType;
-        if (!strcmp(name, "getNetworkInfo") && !strcmp(sig, "(Landroid/net/Network;)Landroid/net/NetworkInfo;")) return CM_getNetworkInfoNetwork;
-    }
-    if (!strcmp(cls, NEXUS)) {
-        if (!strcmp(name, "GFA_SetString") && !strcmp(sig, "(Ljava/lang/String;I)V")) return NexusFont_SetString;
-        if (!strcmp(name, "GFA_GetWordwrapPositionEx") && !strcmp(sig, "(F[I)I")) return NexusFont_GetWordwrapPositionEx;
-    }
-    if (!strcmp(cls, "android/os/Message") && !strcmp(name, "peekData") && !strcmp(sig, "()Landroid/os/Bundle;")) return Message_peekData;
-    if (!strcmp(cls, "android/media/MediaPlayer") && !strcmp(name, "start") && !strcmp(sig, "()V")) return MediaPlayer_start;
-    if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "start") && !strcmp(sig, "()V")) return VideoView_start;
-    if (!strcmp(cls, "android/widget/VideoView") && !strcmp(name, "stopPlayback") && !strcmp(sig, "()V")) return VideoView_stopPlayback;
-    if (!strcmp(cls, "android/widget/VideoView$$ExternalSyntheticLambda0") && !strcmp(name, "run") && !strcmp(sig, "()V")) return VideoView_lambda_run;
-    if (!strcmp(cls, "android/util/StateSet") && !strcmp(name, "stateSetMatches") && !strcmp(sig, "([I[I)Z")) return StateSet_matches;
-    if ((!strcmp(cls, "com/google/android/vending/expansion/downloader/DownloaderClientMarshaller")
-         || !strcmp(cls, "com/google/android/vending/expansion/downloader/impl/DownloaderService"))
-        && !strcmp(name, "startDownloadServiceIfRequired") && !strncmp(sig, "(Landroid/content/Context;", 26)
-        && strlen(sig) > 2 && !strcmp(sig + strlen(sig) - 2, ")I")) return Downloader_startIfRequired;
-    if (!strcmp(cls, "android/view/Display")) {
-        if (!strcmp(name, "getMetrics") && !strcmp(sig, "(Landroid/util/DisplayMetrics;)V")) return Display_getMetrics;
-        if (!strcmp(name, "getSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getSize;
-        if (!strcmp(name, "getRealSize") && !strcmp(sig, "(Landroid/graphics/Point;)V")) return Display_getRealSize;
-        if (!strcmp(name, "getRectSize") && !strcmp(sig, "(Landroid/graphics/Rect;)V")) return Display_getRectSize;
-        if (!strcmp(name, "getWidth") && !strcmp(sig, "()I")) return Display_getWidth;
-        if (!strcmp(name, "getRotation") && !strcmp(sig, "()I")) return Display_getRotation;
-        if (!strcmp(name, "getHeight") && !strcmp(sig, "()I")) return Display_getHeight;
-    }
     if (!strcmp(cls, "java/lang/Object") && !strcmp(name, "getClass") && !strcmp(sig, "()Ljava/lang/Class;")) return Object_getClass;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "loadLibrary") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_loadLibrary;
     if (!strcmp(cls, "java/lang/System") && !strcmp(name, "load") && !strcmp(sig, "(Ljava/lang/String;)V")) return System_load;
-    if (!strcmp(cls, "java/lang/StringFactory") && !strcmp(name, "newStringFromBytes")) {
-        if (!strcmp(sig, "([BLjava/lang/String;)Ljava/lang/String;")) return SF_fromBytesNamed;
-        if (!strcmp(sig, "([BIILjava/lang/String;)Ljava/lang/String;")) return SF_fromBytesRangeNamed;
-    }
     if (strcmp(cls, "java/lang/String")) return NULL;
-    if (!strcmp(name, "getBytes") && !strcmp(sig, "(Ljava/lang/String;)[B")) return String_getBytesNamed;
     if (!strcmp(name, "length") && !strcmp(sig, "()I")) return String_length;
     if (!strcmp(name, "equals") && !strcmp(sig, "(Ljava/lang/Object;)Z")) return String_equals;
     if (!strcmp(name, "hashCode") && !strcmp(sig, "()I")) return String_hashCode;
