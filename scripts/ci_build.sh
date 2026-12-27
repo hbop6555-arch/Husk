@@ -16,11 +16,6 @@ step "fetch sources"
 step "dependencies: libffi glib pixman libucontext libslirp"
 ./scripts/build_ios.sh libffi glib pixman libucontext libslirp
 
-# build_gpu_ios.sh asks for cross-ios-darwin.meson, which no script generates.
-# build_ios.sh writes cross-darwin.meson, the file it describes (host system
-# darwin, subsystem ios), under a different name.
-cp build/ios-arm64/cross-darwin.meson build/ios-arm64/cross-ios-darwin.meson
-
 if [ ! -f build/ios-arm64/sysroot/lib/libANGLE-shared.dylib ]; then
     step "ANGLE (EGL/GLES over Metal)"
     ./scripts/build_angle_ios.sh
@@ -50,6 +45,15 @@ fi
 
 step "on-device pairing (Rust)"
 ./scripts/build_rppairing_ios.sh
+
+# Android 17's runtime adds about 170 MB to the IPA, so it is asked for. iOS loads only code signed with the app, so unlike
+# the Android 17 system, which Husk downloads, it cannot be fetched later.
+if [ "${HUSK_KERNARIUM:-0}" = 1 ]; then
+    step "Kernarium runtime (Android 17)"
+    ./scripts/fetch_kernarium_frameworks.sh
+else
+    rm -rf src/app/Frameworks/Kernarium
+fi
 
 step "app + IPA"
 mkdir -p "$(dirname "$OUT")"

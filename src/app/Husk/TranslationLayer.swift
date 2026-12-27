@@ -163,9 +163,17 @@ struct TLApp: Identifiable {
     /// Its Android package name, once read from the APK.
     var packageName: String? = nil
 
-    /// Whether its manifest files it as a game (android:appCategory="game" or isGame): read for Flutter apps, which are apps
-    /// unless they say otherwise.
+    /// Whether its manifest files it as a game (android:appCategory="game" or isGame).
     var isGameCategory: Bool { apks.first.map { husk_apk_is_game($0) != 0 } ?? false }
+
+    /// A Java runtime can host ordinary apps too. Only game metadata or a recognised game engine warrants immersive gestures.
+    var isGame: Bool { isGameCategory || Self.isGameEngine(report?.engine) }
+
+    static func isGameEngine(_ engine: String?) -> Bool {
+        guard let engine else { return false }
+        return engine.hasPrefix("Unity") || ["Cocos", "Minecraft", "SDL", "Unreal Engine", "Rockstar",
+                                             "Godot", "NativeActivity", "GameMaker", "libGDX"].contains(engine)
+    }
 }
 
 // MARK: - Store
@@ -278,15 +286,32 @@ final class TranslationLayerStore: ObservableObject {
     }
 
     func add(_ urls: [URL], move: Bool = false) {
-        guard !urls.isEmpty, busy == nil else { return }
+        guard !urls.isEmpty else {
+            HuskLog.log("tl", "add: nothing to add")
+            return
+        }
+        guard busy == nil else {
+            HuskLog.log("tl", "add: refused, already \(busy ?? "") for \(urls.map(\.lastPathComponent))")
+            return
+        }
+        let root = TranslationLayer.root
+        HuskLog.log("tl", "add \(urls.map(\.lastPathComponent)) move=\(move) -> \(root.path) "
+            + "(exists=\(FileManager.default.fileExists(atPath: root.path)) "
+            + "writable=\(FileManager.default.isWritableFile(atPath: root.path)))")
         busy = urls.count == 1 ? "Adding \(urls[0].lastPathComponent)…"
                                : "Adding \(urls.count) APKs…"
         Task.detached(priority: .userInitiated) {
             let failure = Self.ingest(urls, move: move)
+            let folders = ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
+                .filter { FileManager.default.fileExists(atPath:
+                    root.appendingPathComponent($0).appendingPathComponent("report.json").path) }
+            HuskLog.log("tl", "add \(failure == nil ? "finished" : "failed: \(failure!)"); "
+                + "\(folders.count) app folder(s) in \(root.path)")
             await MainActor.run {
                 self.busy = nil
                 self.lastError = failure
                 self.reload()
+                HuskLog.log("tl", "store now holds \(self.apps.count) app(s): \(self.apps.map(\.label))")
                 if failure == nil, move { self.adoptDroppedAPKs() }      // the next one waiting, if several were put there
             }
         }
@@ -829,8 +854,8 @@ struct TLClassicAttemptView: View {
             }
         }
         .statusBarHidden(true)
-        .huskHideSystemOverlays()
-        .huskDefersSystemGestures(on: .all)
+        .huskHideSystemOverlays(app.isGame)
+        .huskDefersSystemGestures(on: app.isGame ? .all : [])
         .onAppear {
             HuskOrientation.set(portrait ? .portrait : .landscape)
             UIApplication.shared.isIdleTimerDisabled = settings.keepAwake

@@ -9,11 +9,13 @@ import os
 struct SettingsTab: View {
     @AppStorage(AppWindows.defaultKey) private var multitask = false
     @AppStorage(CompatibilityStore.askKey) private var askCompat = true
+    @AppStorage(Springboard.WallpaperKind.key) private var wallpaper = Springboard.WallpaperKind.classic
+    @AppStorage(Theme.Appearance.key) private var appearance = Theme.Appearance.system
     @ObservedObject private var account = Account.shared
 
     var body: some View {
         NavigationStack {
-            HuskPageList {
+            List {
                 Section {
                     Button { Router.shared.showProfile = true } label: { accountCard }
                         .foregroundStyle(.primary)
@@ -23,19 +25,35 @@ struct SettingsTab: View {
                     }
                 }
 
-                Section("JIT") {
-                    row(JITSettings(), "bolt.fill", .yellow, "JIT & Sideload", "StikJIT is built in — the recommended way")
-                    row(JITLessSettings(), "bolt.slash.fill", .mint, "Play without JIT", "No debugger")
+                Section {
+                    Button { Router.shared.showImport = true } label: {
+                        rowLabel("tray.and.arrow.down.fill", .blue, "Install an app", "Import an APK from Files")
+                    }
+                    .foregroundStyle(.primary)
+                    row(LibrarySettings(), "square.grid.2x2.fill", .blue, "Library", "Your apps and their icons")
+                    row(InstalledAppsSettings(), "square.stack.3d.up.fill", .indigo, "Apps", "Everything installed, and its page")
+                    row(DiscoverView(), "sparkle.magnifyingglass", .mint, "Discover", "Find apps in F-Droid and other repositories")
+                } header: {
+                    Text("Apps")
+                } footer: {
+                    Text("Install APKs from Files or browse Android app repositories.")
+                }
+
+                Section("Personalisation") {
+                    row(WallpaperSettings(), "photo.fill", .cyan, "Wallpaper", detail: wallpaper.title)
+                    row(AppearanceSettings(), "paintbrush.fill", .pink, "Appearance", detail: appearance.title)
                 }
 
                 Section("General") {
-                    row(DiscoverView(), "sparkle.magnifyingglass", .mint, "Discover", "Find apps in F-Droid and other repositories")
-                    row(LibrarySettings(), "square.grid.2x2.fill", .blue, "Library", "Your apps and their icons")
                     row(PerformanceSettings(), "speedometer", .orange, "Performance", "Renderer, sound")
-                    row(AppearanceSettings(), "paintbrush.fill", .pink, "Appearance", "Light or dark, accent colour, app icon")
                     row(FontSettings(), "textformat", .indigo, "Fonts", "Chinese, Japanese and Korean text")
                     row(FAQTab(), "questionmark.circle.fill", .teal, "Help", "Answers to common problems")
                     row(AboutSettings(), "info.circle.fill", .gray, "About Husk", "Version \(Bundle.main.version) · \(Bundle.main.commit)")
+                }
+
+                Section("JIT") {
+                    row(JITSettings(), "bolt.fill", .yellow, "JIT & Sideload", "StikJIT is built in — the recommended way")
+                    row(JITLessSettings(), "bolt.slash.fill", .mint, "Play without JIT", "No debugger")
                 }
 
                 Section {
@@ -99,9 +117,20 @@ struct SettingsTab: View {
                 } header: {
                     Text("Android Emulator")
                 }
+
+                if HuskKernariumBundled() {
+                    Section {
+                        row(KernariumPage(), "cpu.fill", AndroidMark.green, "Android 17", "Experimental: a full Android on its own Linux kernel")
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.large)
+            // Settings > Apps lists the installed apps and opens their pages, and a
+            // page links on to its settings and its report: those links need the
+            // destinations registered in this stack, as the Library's are in its own.
+            .libraryDestinations()
         }
     }
 
@@ -118,9 +147,6 @@ struct SettingsTab: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text("Husk \(Bundle.main.version) · \(Bundle.main.commit)")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right")
@@ -131,24 +157,89 @@ struct SettingsTab: View {
         .contentShape(Rectangle())
     }
 
-    private func row<D: View>(_ destination: D, _ icon: String, _ tint: Color,
-                              _ title: String, _ subtitle: String) -> some View {
-        NavigationLink { destination } label: {
-            Label {
+    /// Every app on the phone, as a list. A row opens the app's own page, which is
+    /// where its graphics settings, save data and report live: the work a home-screen
+    /// icon no longer leads to, because a tap there starts the app.
+    private struct InstalledAppsSettings: View {
+        @ObservedObject private var store = TranslationLayerStore.shared
+        @ObservedObject private var host = AndroidHost.shared
+
+        var body: some View {
+            List {
+                Section {
+                    if store.apps.isEmpty {
+                        Text("Nothing installed yet. Add an app from Install an app.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.apps) { app in
+                        NavigationLink { GamePage(app: app) } label: {
+                            appRow(.game(app), detail: app.report?.runnerName ?? "Translation Layer")
+                        }
+                    }
+                } header: {
+                    if !store.apps.isEmpty { Text("On the Translation Layer") }
+                } footer: {
+                    Text("Games and apps Husk runs itself, without starting Android.")
+                }
+
+                if !host.packages.isEmpty {
+                    Section("In Android") {
+                        ForEach(host.packages, id: \.name) { package in
+                            NavigationLink { AndroidAppPage(app: package) } label: {
+                                appRow(.app(package), detail: package.category)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Apps")
+        }
+
+        private func appRow(_ item: LibraryItem, detail: String?) -> some View {
+            HStack(spacing: 12) {
+                ItemIcon(item: item, size: 30)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
+                    Text(item.title).lineLimit(1)
+                    if let detail, !detail.isEmpty {
+                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func row<D: View>(_ destination: D, _ icon: String, _ tint: Color,
+                              _ title: String, _ subtitle: String? = nil, detail: String? = nil) -> some View {
+        NavigationLink { destination } label: {
+            HStack {
+                rowLabel(icon, tint, title, subtitle)
+                if let detail {
+                    Spacer()
+                    Text(detail).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func rowLabel(_ icon: String, _ tint: Color, _ title: String, _ subtitle: String?) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                if let subtitle {
                     Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
-            } icon: {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(tint.huskGradient)
-                    .frame(width: 30, height: 30)
-                    .overlay {
-                        Image(systemName: icon)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                    }
             }
+        } icon: {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(tint.huskGradient)
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: icon)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white)
+                }
         }
     }
 }
@@ -350,6 +441,11 @@ struct PerformanceSettings: View {
                                  ? String(format: "%.0f fps", runner.fps) : "—")
                 DetailRow(label: "Guest screen",
                           value: "\(QemuRunner.lastGuestRes.w)×\(QemuRunner.lastGuestRes.h)")
+                // What the probe actually allowed. It is the number `-m` was
+                // given, so when a guest is smaller than this phone could once
+                // have run, this is where that shows.
+                DetailRow(label: "Guest memory",
+                          value: runner.lastGuestMiB > 0 ? "\(runner.lastGuestMiB) MiB" : "—")
             } header: {
                 Text("Now")
             }
@@ -941,10 +1037,67 @@ struct SavedMachineSettings: View {
 
 // MARK: - Appearance
 
+private struct WallpaperSettings: View {
+    @AppStorage(Springboard.WallpaperKind.key) private var wallpaper = Springboard.WallpaperKind.classic
+
+    var body: some View {
+        List {
+            Section {
+                SpringboardWallpaper(preview: wallpaper)
+                    .frame(height: 156)
+                    .clipped()
+                    .overlay(alignment: .bottomLeading) {
+                        Text(wallpaper.title)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .padding(16)
+                    }
+                    .listRowInsets(EdgeInsets())
+                    .accessibilityHidden(true)
+            }
+
+            Section {
+                ForEach(Springboard.WallpaperKind.allCases) { choice in
+                    Button {
+                        wallpaper = choice
+                        HuskLog.log("home", "Wallpaper: \(choice.rawValue)")
+                    } label: {
+                        HStack(spacing: 12) {
+                            SpringboardWallpaper(preview: choice)
+                                .frame(width: 36, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
+                                .accessibilityHidden(true)
+                            Text(choice.title)
+                            Spacer()
+                            if choice == wallpaper {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(choice == wallpaper ? .isSelected : [])
+                }
+            } header: {
+                Text("Built-in Wallpapers")
+            } footer: {
+                Text("Your selection applies to Husk’s Home Screen.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Wallpaper")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 struct AppearanceSettings: View {
     @State private var appIcon = HuskAppIcon.current
     @AppStorage(Theme.Appearance.key) private var appearance = Theme.Appearance.system
     @AppStorage(Holiday.key) private var holiday = true
+    /// Husk 3.5's home screen, which the app opens onto only when this is on.
+    @AppStorage(Springboard.key) private var homeScreen = false
     @ObservedObject private var theme = AppTheme.shared
     @Environment(\.colorScheme) private var scheme
     @State private var custom: Color = AppTheme.shared.accentColor
@@ -952,7 +1105,7 @@ struct AppearanceSettings: View {
     private let iconColumns = [GridItem(.adaptive(minimum: 92), spacing: 14)]
 
     var body: some View {
-        HuskForm {
+        Form {
             Section {
                 Picker("Appearance", selection: $appearance) {
                     ForEach(Theme.Appearance.allCases) { Text($0.title).tag($0) }
@@ -968,6 +1121,19 @@ struct AppearanceSettings: View {
                 Text("System follows the phone: light by day, dark by night. The guest's own "
                    + "screen stays dark either way — it is a picture of another phone. "
                    + "Holiday decorations appear from December to early January.")
+            }
+
+            Section {
+                Toggle("iOS Home Screen", isOn: $homeScreen)
+                    .onChange(of: homeScreen) { on in
+                        HuskLog.log("ui", "home screen: \(on ? "on" : "off")")
+                    }
+            } header: {
+                Text("Home Screen")
+            } footer: {
+                Text("Turn this on to open onto a home screen of its own, with every game and app as an icon "
+                   + "and a dock, instead of the tabs. The tabs stay reachable either way, "
+                   + "from the Husk icon on the home screen.")
             }
 
             Section {

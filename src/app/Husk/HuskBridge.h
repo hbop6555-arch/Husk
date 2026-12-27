@@ -14,6 +14,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __OBJC__
+#import "HuskNativeHome.h"
+#endif
+
 /* Mirrors HuskFrameInfo in husk-display.h. */
 typedef struct HuskFrameInfo {
     const void *pixels;
@@ -117,5 +121,11 @@ void husk_balloon_set_bytes(int64_t target_bytes);
 void tl_ld_set_aot_dir(const char *dir);
 #include "../../translation-layer-next/husk-tl-aot.h"
 #include "../../translation-layer-next/husk-tl-codesign.h"
+#include "../../translation-layer-next/husk-tl-xmem.h"
+
+/* --- The Kernarium runtime (KernariumScreen.swift) ---
+   Not QEMU's: this is the other guest backend, loaded from the app's own Frameworks by
+   dlopen. Nothing in it is loaded until Android 17 is started. */
+#include "Kernarium/HuskKernarium.h"
 
 #endif /* HUSK_BRIDGE_H */

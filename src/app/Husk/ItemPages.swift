@@ -119,13 +119,79 @@ private func fileBytes(_ paths: [String]) -> String {
 
 @MainActor private func turnOnJIT() {
     let jit = JITCoordinator.shared
-    if HuskBuiltInJIT.isAvailable { jit.method = .builtIn }
     jit.enable()
 }
 
 // MARK: - a game
 
 /// A translation-layer game: Play, its settings, what it is, and removing it.
+// MARK: - starting an app
+
+/// Everything that happens between asking to open a translation-layer app and its
+/// screen appearing: the JIT-less conversion and signing, Geode's own preparation,
+/// the window preference, and whether another app still holds this process.
+///
+/// One place, because there are now two doors: the app's page and its icon on the
+/// home screen. A launch from an icon that skipped any of this would fail or start
+/// the wrong thing, and the two would drift.
+@MainActor
+enum TLAppStartup {
+    /// Another session is still in this process: starting this one would have to
+    /// unload it, which is what made games slow and crash.
+    static func blockedBy(_ app: TLApp) -> String? {
+        if Router.shared.androidStarted { return "Android" }
+        let apk = app.apks.first
+        guard let loaded = husk_native_loaded_apk().map({ String(cString: $0) }), loaded != apk else { return nil }
+        return GamePage.name(ofLoaded: loaded)
+    }
+
+    /// Prepare, then show: in JIT-less mode the app's libraries are converted and
+    /// signed first (once); with Geode on, whatever it is missing is fetched first.
+    static func play(_ app: TLApp,
+                     progress: @escaping @MainActor (String?) -> Void,
+                     fail: @escaping @MainActor (String) -> Void,
+                     started: @escaping @MainActor () -> Void) {
+        if JITLess.enabled, SigningCertificate.credentials() != nil {
+            progress("Preparing for JIT-less mode…")
+            Task {
+                do {
+                    try await JITLess.prepare(apks: app.apks) { text in Task { @MainActor in progress(text) } }
+                    progress(nil)
+                    convert(app, started: started)
+                } catch {
+                    progress(nil)
+                    fail(error.localizedDescription)
+                }
+            }
+            return
+        }
+        convert(app, started: started)
+    }
+
+    private static func convert(_ app: TLApp, started: @escaping @MainActor () -> Void) {
+        guard TLAppSettings.load(app.id).geode, case .ready = GeodeSupport.shared.current(app) else {
+            if TLAppSettings.load(app.id).geode {
+                Task { await GeodeSupport.shared.prepare(app); started() }
+            } else {
+                started()
+            }
+            return
+        }
+        started()
+    }
+
+    /// Full screen, or in a window over Husk when Multitasking says so for this app.
+    /// `fullScreen` is what the caller shows for the latter.
+    static func present(_ app: TLApp, fullScreen: @escaping @MainActor () -> Void) {
+        if app.report?.runsOnNativeRuntime == true || app.report?.webKind != nil, AppWindows.opensInWindow(app) {
+            AppWindows.shared.open(app)
+        } else {
+            AppWindows.shared.close()
+            fullScreen()
+        }
+    }
+}
+
 struct GamePage: View {
     let app: TLApp
     @ObservedObject private var showcase = ShowcaseStore.shared
@@ -156,12 +222,7 @@ struct GamePage: View {
         return !husk_native_java_ran()
     }
 
-    private var blockedBy: String? {
-        if Router.shared.androidStarted { return "Android" }
-        let apk = app.apks.first
-        guard let loaded = husk_native_loaded_apk().map({ String(cString: $0) }), loaded != apk else { return nil }
-        return Self.name(ofLoaded: loaded)
-    }
+    private var blockedBy: String? { TLAppStartup.blockedBy(app) }
 
     private var compatSubject: CompatSubject? {
         app.packageName.map { CompatSubject(package: $0, name: app.label, isGame: LibraryItem.game(app).isGame, iconPath: app.iconPath) }
@@ -310,44 +371,22 @@ struct GamePage: View {
             Text("\(blockedBy ?? "The other game") is still loaded and only one game can run per session. Husk closes; open it again and \(app.label) starts by itself.")
         }
         .id(jit.attachGeneration)
-        .onAppear {
-            // Kept until JIT is on: this page is rebuilt when it attaches (.id above), and plays then.
+        .task(id: jit.attachGeneration) {
+            // Kept until JIT is on. .id above does not make an onAppear out here run again, so this is keyed on the attach.
             guard Router.shared.autoPlay == app.id, blockedBy == nil, Launcher.jitOn || JITLess.enabled else { return }
             Router.shared.autoPlay = nil
+            HuskLog.log("ui", "autoPlay: starting \(app.id)")
             play()
         }
     }
 
-    /// Play: in JIT-less mode the game's libraries are converted and signed first (once); with Geode on, whatever it is missing
-    /// (a newer release, its resources) is fetched first.
+    /// Play: the same sequence a home-screen icon runs, so both doors prepare alike.
     private func play() {
-        if JITLess.enabled, SigningCertificate.credentials() != nil, preparing == nil {
-            preparing = "Preparing for JIT-less mode…"
-            Task {
-                do {
-                    try await JITLess.prepare(apks: app.apks) { text in Task { @MainActor in preparing = text } }
-                    preparing = nil
-                    playPrepared()
-                } catch {
-                    preparing = nil
-                    prepareFailed = error.localizedDescription
-                }
-            }
-            return
-        }
-        playPrepared()
-    }
-
-    private func playPrepared() {
-        guard TLAppSettings.load(app.id).geode, case .ready = GeodeSupport.shared.current(app) else {
-            if TLAppSettings.load(app.id).geode {
-                Task { await GeodeSupport.shared.prepare(app); start() }
-            } else {
-                start()
-            }
-            return
-        }
-        start()
+        guard preparing == nil else { return }
+        TLAppStartup.play(app,
+                          progress: { preparing = $0 },
+                          fail: { prepareFailed = $0 },
+                          started: { TLAppStartup.present(app) { playing = true } })
     }
 
     /// After a session that got going: how did it run? Once per game per build, and only when it played (a crash has its own sheet).
@@ -372,16 +411,6 @@ struct GamePage: View {
                 if husk_native_loaded_apk() == nil { play() }
                 else { prepareFailed = "The other game did not stop. Use Close Husk to Play instead." }
             }
-        }
-    }
-
-    /// Full screen, or in a window over Husk when Multitasking says so for this app.
-    private func start() {
-        if app.report?.runsOnNativeRuntime == true || app.report?.webKind != nil, AppWindows.opensInWindow(app) {
-            AppWindows.shared.open(app)
-        } else {
-            AppWindows.shared.close()
-            playing = true
         }
     }
 
@@ -558,7 +587,7 @@ struct PS4GamePage: View {
             Text("\(blockedBy ?? "The other game") is still loaded and only one game can run per session. Husk closes; open it again and \(game.title) starts by itself.")
         }
         .id(jit.attachGeneration)
-        .onAppear {
+        .task(id: jit.attachGeneration) {
             guard Router.shared.autoPlay == game.libraryID, Launcher.jitOn, blockedBy == nil, PS4Store.available else { return }
             Router.shared.autoPlay = nil
             playPS4()
@@ -777,6 +806,9 @@ struct AndroidSystemPage: View {
 
     private var note: String? {
         guard !running else { return nil }
+        // Why the last start did not happen, kept where the Start button is --
+        // a toast has gone by the time anyone weighs pressing it again.
+        if let failure = host.startFailure { return failure }
         switch guest.state {
         case .missing: return "Husk's Android runtime is about 760 MB. Android itself follows once it is installed."
         case .failed(let message): return message
