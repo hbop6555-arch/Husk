@@ -632,6 +632,46 @@ static void ft_report(void)
     memset(&FT, 0, sizeof(FT)); FT.start = t;
 }
 
+/* The screen's refresh, told by the screen view's display link (husk_java_vsync). The render thread starts each frame just after a
+ * refresh, so every frame is shown after the same number of refreshes. On its own 60 Hz timer it drifted against the screen: now and
+ * then a frame missed its refresh and was shown a refresh late, and the next one at once, which looks like a stutter at a full 60 fps. */
+static _Atomic int64_t g_vs_next, g_vs_period;
+void tl_javaapp_vsync(int64_t next_ns, int64_t period_ns)
+{
+    if (period_ns < 2000000 || period_ns > 50000000) return;
+    atomic_store_explicit(&g_vs_period, period_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_vs_next, next_ns, memory_order_release);
+}
+static int64_t up_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+/* The first refresh at or after t on the screen's grid, or 0 when the screen has told none for a second (no screen view, or a main
+ * thread held up for that long): the render thread then keeps its own timer. */
+static int64_t vsync_at_or_after(int64_t t)
+{
+    int64_t at = atomic_load_explicit(&g_vs_next, memory_order_acquire), p = atomic_load_explicit(&g_vs_period, memory_order_relaxed);
+    if (!at || !p || t - at > 1000000000ll) return 0;
+    if (t <= at) return at - ((at - t) / p) * p;
+    return at + ((t - at + p - 1) / p) * p;
+}
+
+/* cocos2d-x paces itself inside onDrawFrame: it sleeps for twice what is left of its frame interval, and measures that from the
+ * start of the frame before, so its frames come short and long by turns (Soccer Superstars 2012 asks for 20 fps and got frames of
+ * ~10 and ~90 ms; a touch waits for the next frame, so sometimes for 90 ms). While such a frame runs its sleep is skipped
+ * (tl_javaapp_sleep_paced) and the render thread waits out the interval instead, as a whole number of refreshes. */
+static _Thread_local bool t_sleep_paced;
+bool tl_javaapp_sleep_paced(void) { return t_sleep_paced; }
+static int64_t cocos_interval(void)
+{
+    static int64_t iv, read_at;
+    int64_t t = now_ns();
+    if (read_at && t - read_at < 1000000000ll) return iv;
+    read_at = t; iv = 0;
+    if (!tl_dvm_defines_class("org/cocos2dx/lib/Cocos2dxRenderer")) return 0;
+    jvalue v = tl_jni_get_static("org/cocos2dx/lib/Cocos2dxRenderer", "animationInterval", "J");
+    if (tl_jni_pending()) { tl_jni_clear(); return 0; }
+    if (v.j >= 4000000 && v.j <= 200000000) iv = v.j;
+    return iv;
+}
+
 static void log_pending(const char *where)
 {
     char buf[600];
@@ -1144,9 +1184,9 @@ static void *gl_main(void *arg)
     jobj *gl10 = NULL, *app_renderer = NULL, *app_view = NULL;
     jvalue p1[1];
     unsigned (*destroyContext)(EGLDisplay, EGLContext) = tl_egl_resolve("eglDestroyContext");
-    int64_t next = now_ns();
+    int64_t next = now_ns(), last_vs = 0, logged_iv = -1;
     while (!atomic_load(&A.ended)) {
-        if (atomic_load(&A.paused)) { usleep(20000); next = now_ns(); continue; }
+        if (atomic_load(&A.paused)) { usleep(20000); next = now_ns(); last_vs = 0; continue; }
         /* ANGLE draws through Metal, which autoreleases objects every frame (command buffers, drawables, encoders). A
          * pthread's implicit pool drains only when the thread ends, so without this each frame's stayed: Soccer
          * Superstars lost ~1.6 GB in five minutes of play. */
@@ -1223,7 +1263,9 @@ static void *gl_main(void *arg)
                 /* through the view, which skips the frame while it is paused; and not for a view another has replaced */
                 if (__atomic_load_n(&A.gl_renderer, __ATOMIC_ACQUIRE) == app_renderer) {
                     int64_t fd0 = now_ns(), fc0 = cpu_ns();
+                    t_sleep_paced = cocos_interval() > 0;
                     tl_jni_call(app_view, "huskDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", p1);
+                    t_sleep_paced = false;
                     FT.draw += now_ns() - fd0; FT.draw_cpu += cpu_ns() - fc0; FT.n++;
                     if (tl_jni_pending()) log_pending("onDrawFrame");
                 }
@@ -1244,15 +1286,38 @@ static void *gl_main(void *arg)
             atomic_fetch_add(&A.frames, 1);
         }
         if (app_fresh) app_frame_shown(q);
-        next += 1000000000ll / 60;
-        int64_t late = now_ns() - next;
-        if (late > 100000000ll) next = now_ns();
-        else if (late < 0 && !sync) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); FT.idle += -late; }
-        else if (late < 0) {
-            int64_t fw0 = now_ns();
-            app_frame_wait(app_seq, (long)(-late));
-            FT.idle += now_ns() - fw0;
-            if (now_ns() < next) next = now_ns();       /* woken by the app's frame: the next tick counts from it */
+        /* the next frame: a 60th of a second on, or the cocos2d-x game's own interval, as whole refreshes of the screen */
+        int64_t civ = app ? cocos_interval() : 0, want = civ ? civ : 1000000000ll / 60;
+        int64_t vs = sync ? 0 : vsync_at_or_after(up_ns());
+        if (vs) {
+            int64_t p = atomic_load_explicit(&g_vs_period, memory_order_relaxed);
+            int64_t k = (want + p / 2) / p;
+            if (k < 1) k = 1;
+            int64_t target = last_vs ? vsync_at_or_after(last_vs + k * p - p / 2) : vs;
+            if (target < vs) target = vs;                 /* late: the next refresh, keeping to the grid */
+            last_vs = target;
+            if (civ != logged_iv) {
+                logged_iv = civ;
+                tl_log_line("javaapp: frames start on the screen's refresh (every %.1f ms), %lld refresh(es) apart%s", p / 1e6, (long long)k,
+                            civ ? "; cocos2d-x's own frame sleep is left to this" : "");
+            }
+            int64_t wake = target + 300000;               /* just after it: a whole refresh to draw before the next */
+            int64_t w0 = now_ns();
+            for (int64_t left; (left = wake - up_ns()) > 0;) { struct timespec ts = { 0, (long)left }; nanosleep(&ts, NULL); }
+            FT.idle += now_ns() - w0;
+            next = now_ns();
+        } else {
+            /* no refresh to go by (or the app waits for its frames to be shown): the render thread's own timer, as before */
+            next += want;
+            int64_t late = now_ns() - next;
+            if (late > 100000000ll) next = now_ns();
+            else if (late < 0 && !sync) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); FT.idle += -late; }
+            else if (late < 0) {
+                int64_t fw0 = now_ns();
+                app_frame_wait(app_seq, (long)(-late));
+                FT.idle += now_ns() - fw0;
+                if (now_ns() < next) next = now_ns();       /* woken by the app's frame: the next tick counts from it */
+            }
         }
         if (app) ft_report();
         objc_autoreleasePoolPop(frame_pool);

@@ -60,6 +60,12 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     /// mean time one frame takes it. Refreshed once a second from the runtime's own counters.
     private let stats = UILabel()
     private var statsTimer: Timer?
+    /// A Java app's render thread starts its frames on the screen's refresh: this tells it when they come (husk_java_vsync).
+    private var vsyncLink: CADisplayLink?
+    /// The display link's target. A separate object, because a display link holds on to its target until it is invalidated.
+    private final class VsyncTarget: NSObject {
+        @objc func refresh(_ link: CADisplayLink) { husk_java_vsync(link.timestamp, link.targetTimestamp) }
+    }
 
     /// Called when three fingers tap at once: the way back to the interface while it is hidden.
     var onThreeFingerTap: (() -> Void)?
@@ -237,7 +243,7 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         husk_flutter_set_keyboard_inset(Int32((covered * contentScaleFactor).rounded()))
     }
 
-    deinit { statsTimer?.invalidate(); NotificationCenter.default.removeObserver(self) }
+    deinit { statsTimer?.invalidate(); vsyncLink?.invalidate(); NotificationCenter.default.removeObserver(self) }
 
     private func updateStats() {
         var p = husk_unity_perf()
@@ -283,11 +289,19 @@ final class TLUnityUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         super.didMoveToWindow()
         statsTimer?.invalidate()
         statsTimer = nil
+        vsyncLink?.invalidate()
+        vsyncLink = nil
         if window != nil {
             if engine == .java {
                 // Read each time the app comes to the screen, before it launches or resumes. Its data folder is inside its own.
                 let id = ((dataDir as NSString).deletingLastPathComponent as NSString).lastPathComponent
                 husk_java_set_frame_sync(TLAppSettings.load(id).frameSync ? 1 : 0)
+                // Sixty a second at most: the games are made for it, and on a ProMotion screen a 120 Hz refresh would only wake
+                // the render thread twice as often for nothing.
+                let link = CADisplayLink(target: VsyncTarget(), selector: #selector(VsyncTarget.refresh(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                link.add(to: .main, forMode: .common)
+                vsyncLink = link
             }
             husk_unity_set_paused(false)
             statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.updateStats() }

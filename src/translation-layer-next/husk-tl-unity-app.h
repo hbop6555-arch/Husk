@@ -81,6 +81,8 @@ void husk_java_set_insets(int left, int top, int right, int bottom, int keyboard
 void husk_java_set_night_mode(int night);
 /* An app that draws in its own window (SDL, so Ren'Py) waits for each frame to be shown before it draws the next; any time. */
 void husk_java_set_frame_sync(int on);
+/* From the screen view's display link on every refresh: CADisplayLink's timestamp and targetTimestamp (seconds, CACurrentMediaTime). */
+void husk_java_vsync(double timestamp, double target_timestamp);
 void husk_java_insert_text(const char *utf8);
 void husk_java_delete_backward(void);
 void husk_java_text_action(void);

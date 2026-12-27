@@ -48,6 +48,10 @@ void tl_javaapp_back(void);
 void tl_javaapp_set_paused(bool paused);
 /* An app with its own EGL window waits in each swap until its frame is on the screen (off unless asked for). */
 void tl_javaapp_set_frame_sync(bool on);
+/* The screen's refresh (CLOCK_UPTIME_RAW ns, the clock of CACurrentMediaTime): when the next is due and how far apart they come. */
+void tl_javaapp_vsync(int64_t next_ns, int64_t period_ns);
+/* True while the render thread runs a cocos2d-x frame whose own sleep Husk's pacing stands in for (Thread.sleep skips it). */
+bool tl_javaapp_sleep_paced(void);
 /* The host keyboard's typing, to the focused text field: text, one delete before the cursor, the editor action (return), the
    keyboard closed by the host. */
 void tl_javaapp_text(const char *utf8);

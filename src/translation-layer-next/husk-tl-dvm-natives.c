@@ -673,9 +673,11 @@ jobj *dvm_current_thread(void)
     return t;
 }
 NAT(Thread_currentThread) { UNUSED; *ret = L(dvm_current_thread()); return true; }
+bool tl_javaapp_sleep_paced(void);
 NAT(Thread_sleep)
 {
     (void)self; (void)ret;
+    if (tl_javaapp_sleep_paced()) return true;   /* cocos2d-x's frame sleep: the render thread paces the frame instead */
     int64_t ms = a[1].j; int32_t ns = a[2].i;
     struct timespec ts = { (time_t)(ms / 1000), (long)((ms % 1000) * 1000000 + ns) };
     nanosleep(&ts, NULL);
