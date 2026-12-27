@@ -1287,11 +1287,11 @@ static void *gl_main(void *arg)
         }
         if (app_fresh) app_frame_shown(q);
         /* the next frame: a 60th of a second on, or the cocos2d-x game's own interval, as whole refreshes of the screen */
-        int64_t civ = app ? cocos_interval() : 0, want = civ ? civ : 1000000000ll / 60;
+        int64_t civ = app ? cocos_interval() : 0, frame_ns = civ ? civ : 1000000000ll / 60;
         int64_t vs = sync ? 0 : vsync_at_or_after(up_ns());
         if (vs) {
             int64_t p = atomic_load_explicit(&g_vs_period, memory_order_relaxed);
-            int64_t k = (want + p / 2) / p;
+            int64_t k = (frame_ns + p / 2) / p;
             if (k < 1) k = 1;
             int64_t target = last_vs ? vsync_at_or_after(last_vs + k * p - p / 2) : vs;
             if (target < vs) target = vs;                 /* late: the next refresh, keeping to the grid */
@@ -1308,7 +1308,7 @@ static void *gl_main(void *arg)
             next = now_ns();
         } else {
             /* no refresh to go by (or the app waits for its frames to be shown): the render thread's own timer, as before */
-            next += want;
+            next += frame_ns;
             int64_t late = now_ns() - next;
             if (late > 100000000ll) next = now_ns();
             else if (late < 0 && !sync) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); FT.idle += -late; }

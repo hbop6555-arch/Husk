@@ -8,6 +8,7 @@
 #ifndef HUSK_TL_DVM_JAVAAPP_H
 #define HUSK_TL_DVM_JAVAAPP_H
 
+#include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
